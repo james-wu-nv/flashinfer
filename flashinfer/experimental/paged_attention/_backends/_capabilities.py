@@ -125,8 +125,8 @@ class PagedAttentionCapabilities:
         self,
         *,
         cc_major: int,
-        q_dtype: torch.dtype,
-        kv_dtype: torch.dtype,
+        q_data_type: torch.dtype,
+        kv_data_type: torch.dtype,
         head_dim_qk: int,
         head_dim_vo: int,
         page_size: int,
@@ -143,14 +143,14 @@ class PagedAttentionCapabilities:
         """Return None if runnable, else the exclusion reason (for explain())."""
         if cc_major not in self.cc_majors:
             return f"unsupported compute capability sm_{cc_major}x"
-        if q_dtype not in self.q_dtypes:
-            return f"unsupported q dtype {q_dtype}"
-        if kv_dtype not in self.kv_dtypes:
-            return f"unsupported kv dtype {kv_dtype}"
-        if kv_dtype != q_dtype and not (
-            _is_fp8(kv_dtype) and q_dtype in (torch.float16, torch.bfloat16)
+        if q_data_type not in self.q_dtypes:
+            return f"unsupported q dtype {q_data_type}"
+        if kv_data_type not in self.kv_dtypes:
+            return f"unsupported kv dtype {kv_data_type}"
+        if kv_data_type != q_data_type and not (
+            _is_fp8(kv_data_type) and q_data_type in (torch.float16, torch.bfloat16)
         ):
-            return f"unsupported q/kv dtype pair ({q_dtype}, {kv_dtype})"
+            return f"unsupported q/kv dtype pair ({q_data_type}, {kv_data_type})"
         if (head_dim_qk, head_dim_vo) not in self.head_dims:
             return f"unsupported head dims ({head_dim_qk}, {head_dim_vo})"
         if self.page_sizes is not None and page_size not in self.page_sizes:

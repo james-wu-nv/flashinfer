@@ -896,7 +896,7 @@ def test_attention_ts_context_one_shot_apis_reject_cuda_graph_capture(
             num_qo_heads=2,
             num_kv_heads=1,
             head_dim_qk=128,
-            q_dtype=torch.float16,
+            q_data_type=torch.float16,
             causal=False,
             backend="fa2",
         )
@@ -1026,7 +1026,7 @@ def test_attention_ts_context_run_rejects_causal_q_longer_than_kv(paged: bool):
             num_qo_heads=4,
             num_kv_heads=4,
             head_dim_qk=128,
-            q_dtype=torch.bfloat16,
+            q_data_type=torch.bfloat16,
             kv_layout="HND",
             causal=True,
             backend="fa2",

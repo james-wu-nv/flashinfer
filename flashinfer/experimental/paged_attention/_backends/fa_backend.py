@@ -261,13 +261,13 @@ class _FaBackend:
         else:
             from ....attention._core import BatchAttentionWithAttentionSinkWrapper
 
-            q_dtype, kv_dtype, head_dim_qk, head_dim_vo, window_left = sink_key
+            q_data_type, kv_data_type, head_dim_qk, head_dim_vo, window_left = sink_key
             wrapper = BatchAttentionWithAttentionSinkWrapper(
                 self._workspace,
                 self._kv_layout,
                 backend=self.name,
-                q_data_type=q_dtype,
-                kv_data_type=kv_dtype,
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
                 head_dim_qk=head_dim_qk,
                 head_dim_vo=head_dim_vo,
                 window_left=window_left,
@@ -288,8 +288,8 @@ class _FaBackend:
     def _sink_key(meta: PlanMetadata) -> Tuple:
         # the variant module only distinguishes windowed / unwindowed
         return (
-            meta.q_dtype,
-            meta.kv_dtype,
+            meta.q_data_type,
+            meta.kv_data_type,
             meta.head_dim_qk,
             meta.head_dim_vo,
             -1 if meta.window_left < 0 else 0,
@@ -357,7 +357,7 @@ class _FaBackend:
         num_kv_heads: int,
         head_dim_qk: int,
         head_dim_vo: int,
-        kv_dtype: torch.dtype,
+        kv_data_type: torch.dtype,
         batch_size: int,
         total_q_tokens: int,
         use_cuda_graph: bool,
@@ -399,7 +399,7 @@ class _FaBackend:
             (total_q_tokens - batch_size + 1) * gqa,
             head_dim_vo,
             head_dim_qk,
-            _dtype_bytes(kv_dtype),
+            _dtype_bytes(kv_data_type),
             smem_optin,
         )
         return max(
@@ -431,7 +431,7 @@ class _FaBackend:
         pages = (kv + page - 1) // page
         batch = meta.batch_size
         cap = self._graph_capacity
-        kv_bytes = _dtype_bytes(meta.kv_dtype)
+        kv_bytes = _dtype_bytes(meta.kv_data_type)
         if cap is not None:
             rows = cap.total_q_tokens
             tiles = _fa2_cta_tile_q(
@@ -510,7 +510,7 @@ class _FaBackend:
             num_kv_heads=meta.num_kv_heads,
             head_dim_qk=meta.head_dim_qk,
             head_dim_vo=meta.head_dim_vo,
-            kv_dtype=meta.kv_dtype,
+            kv_data_type=meta.kv_data_type,
             batch_size=meta.batch_size,
             total_q_tokens=cap.total_q_tokens
             if cap is not None
@@ -713,8 +713,8 @@ class _FaBackend:
             causal=meta.causal,
             window_left=meta.window_left,
             logits_soft_cap=meta.logits_soft_cap,  # None -> 0.0 (off) in the wrapper
-            q_data_type=meta.q_dtype,
-            kv_data_type=meta.kv_dtype,
+            q_data_type=meta.q_data_type,
+            kv_data_type=meta.kv_data_type,
             seq_lens=derived.require("kv_seq_lens_host"),
             max_token_per_sequence=meta.max_q_len,
             max_sequence_kv=meta.max_kv_len,

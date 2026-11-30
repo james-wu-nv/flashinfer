@@ -94,8 +94,8 @@ def workspace_requirements(
     num_kv_heads: int,
     head_dim_qk: int,
     head_dim_vo: Optional[int] = None,
-    q_dtype: torch.dtype,
-    kv_dtype: Optional[torch.dtype] = None,
+    q_data_type: torch.dtype,
+    kv_data_type: Optional[torch.dtype] = None,
     kv_layout: str = "HND",
     causal: bool = True,
     lse_mode: Optional[str] = None,
@@ -126,7 +126,7 @@ def workspace_requirements(
     if dev.type == "cuda" and dev.index is None:
         dev = torch.device("cuda", torch.cuda.current_device())
     head_dim_vo = head_dim_vo if head_dim_vo is not None else head_dim_qk
-    kv_dtype = kv_dtype if kv_dtype is not None else q_dtype
+    kv_data_type = kv_data_type if kv_data_type is not None else q_data_type
     # None bounds plans with and without an LSE output.  The base changes
     # neither a bound nor the candidate set, so any LSE mode stands for it.
     if lse_mode is not None:
@@ -148,8 +148,8 @@ def workspace_requirements(
             num_kv_heads=num_kv_heads,
             head_dim_qk=head_dim_qk,
             head_dim_vo=head_dim_vo,
-            q_dtype=q_dtype,
-            kv_dtype=kv_dtype,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
             page_size=capacity.page_size,
             kv_layout=kv_layout,
             causal=causal,
@@ -169,7 +169,7 @@ def workspace_requirements(
         num_kv_heads=num_kv_heads,
         head_dim_qk=head_dim_qk,
         head_dim_vo=head_dim_vo,
-        kv_dtype=kv_dtype,
+        kv_data_type=kv_data_type,
         page_size=capacity.page_size,
         batch_size=capacity.batch_size,
         total_q_tokens=capacity.total_q_tokens,
@@ -359,8 +359,8 @@ class PagedAttentionController:
         num_kv_heads: int,
         head_dim_qk: int,
         head_dim_vo: Optional[int] = None,
-        q_dtype: torch.dtype,
-        kv_dtype: Optional[torch.dtype] = None,
+        q_data_type: torch.dtype,
+        kv_data_type: Optional[torch.dtype] = None,
         kv_layout: str = "HND",
         causal: bool = True,
         window_left: int = -1,
@@ -383,7 +383,7 @@ class PagedAttentionController:
             f"{self.device}",
         )
         head_dim_vo = head_dim_vo if head_dim_vo is not None else head_dim_qk
-        kv_dtype = kv_dtype if kv_dtype is not None else q_dtype
+        kv_data_type = kv_data_type if kv_data_type is not None else q_data_type
         # here, not only in resolve_paged_attention(): a pinned Resolution is
         # not re-resolved, and its config key compares with ``==``
         _expect_heads(num_qo_heads, num_kv_heads)
@@ -418,8 +418,8 @@ class PagedAttentionController:
                 num_kv_heads,
                 head_dim_qk,
                 head_dim_vo,
-                q_dtype,
-                kv_dtype,
+                q_data_type,
+                kv_data_type,
                 metadata.page_size,
                 kv_layout,
                 causal,
@@ -449,8 +449,8 @@ class PagedAttentionController:
                 num_kv_heads=num_kv_heads,
                 head_dim_qk=head_dim_qk,
                 head_dim_vo=head_dim_vo,
-                q_dtype=q_dtype,
-                kv_dtype=kv_dtype,
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
                 page_size=metadata.page_size,
                 kv_layout=kv_layout,
                 causal=causal,
@@ -564,8 +564,8 @@ class PagedAttentionController:
                 head_dim_vo=head_dim_vo,
                 page_size=metadata.page_size,
                 kv_layout=kv_layout,
-                q_dtype=q_dtype,
-                kv_dtype=kv_dtype,
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
                 causal=causal,
                 window_left=window_left,
                 logits_soft_cap=logits_soft_cap,
@@ -626,8 +626,8 @@ class PagedAttentionController:
                 num_kv_heads=num_kv_heads,
                 head_dim_qk=head_dim_qk,
                 head_dim_vo=head_dim_vo,
-                q_dtype=q_dtype,
-                kv_dtype=kv_dtype,
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
                 causal=causal,
                 window_left=window_left,
                 kv_layout=kv_layout,
@@ -864,8 +864,8 @@ class PagedAttentionController:
                     f"page_size={m.page_size}, D={dim_})"
                     f"{swapped_hint}"
                 )
-            if t.dtype != m.kv_dtype:
-                raise ValueError(f"{name} dtype {t.dtype} != planned {m.kv_dtype}")
+            if t.dtype != m.kv_data_type:
+                raise ValueError(f"{name} dtype {t.dtype} != planned {m.kv_data_type}")
             # Same ABI as q below: the bindings pass page/head/token strides
             # only, so a non-unit head_dim stride would be silently misread.
             if t.stride(-1) != 1:
@@ -883,8 +883,8 @@ class PagedAttentionController:
                 f"q shape {tuple(q.shape)} does not match plan "
                 f"(H={m.num_qo_heads}, D={m.head_dim_qk})"
             )
-        if q.dtype != m.q_dtype:
-            raise ValueError(f"q dtype {q.dtype} != planned {m.q_dtype}")
+        if q.dtype != m.q_data_type:
+            raise ValueError(f"q dtype {q.dtype} != planned {m.q_data_type}")
         total = m.total_q_tokens
         if self._graph is not None:
             # graph mode: q/out/lse are the capture buffers, at most the
@@ -973,9 +973,9 @@ class PagedAttentionController:
                 and out.is_contiguous(),
                 "out must be contiguous (total_q_tokens, num_qo_heads, head_dim_vo)",
             )
-            if out.dtype != m.q_dtype:
+            if out.dtype != m.q_data_type:
                 raise ValueError(
-                    f"out must match q dtype {m.q_dtype}, got {out.dtype} — "
+                    f"out must match q dtype {m.q_data_type}, got {out.dtype} — "
                     "allocate with torch.empty(..., dtype=q.dtype, device=q.device)"
                 )
         if lse is not None:
@@ -1000,7 +1000,7 @@ class PagedAttentionController:
             raise ValueError(
                 f"sm_scale must be a positive finite host float, got {sm_scale!r}"
             )
-        # Per-tensor K / V scales for any planned kv_dtype: the dequantization
+        # Per-tensor K / V scales for any planned kv_data_type: the dequantization
         # scales of an fp8 cache, or (legacy wrapper semantics) a plain
         # multiplier of a fp16 / bf16 cache.  Either way the backend folds
         # k_scale into the softmax scale it launches with -- so soft cap,

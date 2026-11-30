@@ -168,8 +168,8 @@ def resolve_config_key(
     num_kv_heads,
     head_dim_qk,
     head_dim_vo,
-    q_dtype,
-    kv_dtype,
+    q_data_type,
+    kv_data_type,
     page_size,
     kv_layout,
     causal,
@@ -215,8 +215,8 @@ def resolve_config_key(
         num_kv_heads,
         head_dim_qk,
         head_dim_vo,
-        str(q_dtype),
-        str(kv_dtype),
+        str(q_data_type),
+        str(kv_data_type),
         page_size,
         kv_layout,
         causal,
@@ -597,8 +597,8 @@ class PlanMetadata:
     num_kv_heads: int
     head_dim_qk: int
     head_dim_vo: int
-    q_dtype: torch.dtype
-    kv_dtype: torch.dtype
+    q_data_type: torch.dtype
+    kv_data_type: torch.dtype
     causal: bool
     window_left: int
     kv_layout: str

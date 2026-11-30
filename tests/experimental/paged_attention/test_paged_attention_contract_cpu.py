@@ -81,7 +81,7 @@ _BASE = dict(
     num_qo_heads=8,
     num_kv_heads=2,
     head_dim_qk=128,
-    q_dtype=torch.bfloat16,
+    q_data_type=torch.bfloat16,
     page_size=16,
     lse_mode="base2",
 )
@@ -100,8 +100,8 @@ KEY_KW = dict(
     num_kv_heads=2,
     head_dim_qk=128,
     head_dim_vo=128,
-    q_dtype=torch.bfloat16,
-    kv_dtype=torch.bfloat16,
+    q_data_type=torch.bfloat16,
+    kv_data_type=torch.bfloat16,
     page_size=16,
     kv_layout="HND",
     causal=True,
@@ -123,8 +123,8 @@ KEY_DRIFT = dict(
     num_kv_heads=1,
     head_dim_qk=64,
     head_dim_vo=64,
-    q_dtype=torch.float16,
-    kv_dtype=torch.float8_e4m3fn,
+    q_data_type=torch.float16,
+    kv_data_type=torch.float8_e4m3fn,
     page_size=32,
     kv_layout="NHD",
     causal=False,
@@ -267,8 +267,8 @@ def _reason(name, **over):
     cap = CAPABILITIES[name]
     kw = dict(
         cc_major=min(cap.cc_majors),
-        q_dtype=torch.bfloat16,
-        kv_dtype=torch.bfloat16,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
         head_dim_qk=128,
         head_dim_vo=128,
         page_size=16,
@@ -293,16 +293,16 @@ def _capability_rows():
             (
                 name,
                 "cc7-before-dtype",
-                dict(cc_major=7, q_dtype=torch.float32, kv_dtype=torch.float32),
+                dict(cc_major=7, q_data_type=torch.float32, kv_data_type=torch.float32),
                 "compute capability",
             ),
             (
                 name,
                 "q-fp32",
-                dict(q_dtype=torch.float32, kv_dtype=torch.float32),
+                dict(q_data_type=torch.float32, kv_data_type=torch.float32),
                 "unsupported q dtype",
             ),
-            (name, "kv-f16-q-bf16", dict(kv_dtype=torch.float16), "dtype pair"),
+            (name, "kv-f16-q-bf16", dict(kv_data_type=torch.float16), "dtype pair"),
             (name, "d32", dict(head_dim_qk=32, head_dim_vo=32), "head dims"),
             (name, "nhd", dict(kv_layout="NHD"), None),
             (name, "no-lse", dict(need_lse=False), None),
@@ -310,13 +310,13 @@ def _capability_rows():
     # e5m2 KV: the generated fa2 kernels dequantize both fp8 formats
     # (measured on B200, see _capabilities.py); nobody else declares fp8 KV
     rows += [
-        (name, "kv-e5m2", dict(kv_dtype=torch.float8_e5m2), "unsupported kv dtype")
+        (name, "kv-e5m2", dict(kv_data_type=torch.float8_e5m2), "unsupported kv dtype")
         for name in CAPABILITIES
         if name != "fa2"
     ]
     rows += [
-        ("fa2", "fp8-kv", dict(kv_dtype=torch.float8_e4m3fn), None),
-        ("fa2", "kv-e5m2", dict(kv_dtype=torch.float8_e5m2), None),
+        ("fa2", "fp8-kv", dict(kv_data_type=torch.float8_e4m3fn), None),
+        ("fa2", "kv-e5m2", dict(kv_data_type=torch.float8_e5m2), None),
         ("fa2", "d64", dict(head_dim_qk=64, head_dim_vo=64), None),
         ("fa2", "d256", dict(head_dim_qk=256, head_dim_vo=256), None),
         # 512: the Ampere+ large-head path, fa2 only (measured on B200)
@@ -342,7 +342,12 @@ def _capability_rows():
         ("fa2", "noncausal", dict(causal=False), None),
         ("fa2", "window0", dict(window_left=0), None),
         ("fa3", "cc10", dict(cc_major=10), "compute capability"),
-        ("fa3", "fp8-kv", dict(kv_dtype=torch.float8_e4m3fn), "unsupported kv dtype"),
+        (
+            "fa3",
+            "fp8-kv",
+            dict(kv_data_type=torch.float8_e4m3fn),
+            "unsupported kv dtype",
+        ),
         ("fa3", "d192-128", dict(head_dim_qk=192, head_dim_vo=128), "head dims"),
         ("fa3", "window0", dict(window_left=0), None),
         ("fa3", "noncausal", dict(causal=False), None),
@@ -363,13 +368,18 @@ def _capability_rows():
             "dense block table",
         ),
         ("cudnn", "csr-page8", dict(kv_input_form="page_indices", page_size=8), None),
-        ("cudnn", "fp8-kv", dict(kv_dtype=torch.float8_e4m3fn), "unsupported kv dtype"),
+        (
+            "cudnn",
+            "fp8-kv",
+            dict(kv_data_type=torch.float8_e4m3fn),
+            "unsupported kv dtype",
+        ),
         # (the legacy wrapper's explicit cuDNN backend takes an fp8 q over an
         # fp8 KV cache, and a sliding window: known differences, design doc)
         (
             "cudnn",
             "fp8-q",
-            dict(q_dtype=torch.float8_e4m3fn, kv_dtype=torch.float8_e4m3fn),
+            dict(q_data_type=torch.float8_e4m3fn, kv_data_type=torch.float8_e4m3fn),
             "unsupported q dtype",
         ),
         ("trtllm-gen", "cc9", dict(cc_major=9), "compute capability"),
@@ -399,7 +409,7 @@ def _capability_rows():
         (
             "trtllm-gen",
             "fp8-kv",
-            dict(kv_dtype=torch.float8_e4m3fn),
+            dict(kv_data_type=torch.float8_e4m3fn),
             "unsupported kv dtype",
         ),
         (
@@ -904,7 +914,7 @@ def test_controller_rejects_calls_before_plan_without_cuda():
             num_qo_heads=8,
             num_kv_heads=2,
             head_dim_qk=128,
-            q_dtype=torch.bfloat16,
+            q_data_type=torch.bfloat16,
         )
 
 
@@ -1001,7 +1011,7 @@ def test_plan_checks_head_counts_alike_on_every_backend_path(
     anything is resolved or published."""
     backend = {"auto": "auto", "named": "fa2", "pinned": _resolve(10, **_HEADS)}[path]
     ctl = PagedAttentionController(torch.empty(64, dtype=torch.uint8))
-    kwargs = dict(_HEADS, head_dim_qk=128, q_dtype=torch.bfloat16, lse_mode="base2")
+    kwargs = dict(_HEADS, head_dim_qk=128, q_data_type=torch.bfloat16, lse_mode="base2")
     kwargs.update(heads)
     with pytest.raises(ValueError, match=match) as error:
         ctl.plan(_host_metadata([4, 4], [64, 64]), backend=backend, **kwargs)

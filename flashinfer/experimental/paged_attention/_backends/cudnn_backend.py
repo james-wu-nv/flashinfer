@@ -356,7 +356,7 @@ class _CudnnBackend:
         # the offsets keep changing in place (graph mode), so run() keeps
         # calling the entry there.
         if not cudnn_prefill._cudnn_supports_paged_token_offsets(
-            meta.q_dtype, explicit_q=True, explicit_kv=True
+            meta.q_data_type, explicit_q=True, explicit_kv=True
         ):
             return None
         b = meta.batch_size
@@ -364,7 +364,7 @@ class _CudnnBackend:
             *declared,
             meta.causal,
             meta.need_lse,
-            o_data_type=meta.q_dtype,
+            o_data_type=meta.q_data_type,
             actual_seq_lens_q=derived.require(FORM_Q_SEQ_LENS).view(b, 1, 1, 1),
             actual_seq_lens_kv=meta.kv_seq_lens.view(b, 1, 1, 1),
             block_tables=block_tables,  # width == ceil(graph_kv / page)
@@ -372,7 +372,7 @@ class _CudnnBackend:
             batch_offsets_o=meta.qo_indptr,
             batch_offsets_stats=meta.qo_indptr if path == "direct" else None,
         ).resolve_from_plan(
-            meta.q_dtype,
+            meta.q_data_type,
             meta.num_qo_heads,
             meta.num_kv_heads,
             meta.head_dim_qk,
@@ -389,7 +389,7 @@ class _CudnnBackend:
         # descriptor keys when only the pointers changed (eager re-plans with
         # fresh metadata tensors of one layout).
         return cudnn_prefill._CudnnPrefillPlan.prepare(
-            metadata, meta.q_dtype, self._workspace.device, self._cudnn_plan
+            metadata, meta.q_data_type, self._workspace.device, self._cudnn_plan
         )
 
     def plan(self, meta: PlanMetadata, derived: Derived) -> None:

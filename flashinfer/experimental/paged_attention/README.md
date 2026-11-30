@@ -46,7 +46,7 @@ config = dict(
     num_qo_heads=32,
     num_kv_heads=8,
     head_dim_qk=128,
-    q_dtype=torch.bfloat16,
+    q_data_type=torch.bfloat16,
     kv_layout="HND",
     causal=True,
 )

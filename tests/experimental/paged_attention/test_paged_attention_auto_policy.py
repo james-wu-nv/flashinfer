@@ -82,8 +82,8 @@ def _facts(q_lens, kv_lens, *, hq=32, hk=8, host=True, graph=False, **over):
         head_dim_vo=128,
         page_size=16,
         kv_layout="HND",
-        q_dtype=torch.bfloat16,
-        kv_dtype=torch.bfloat16,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
         causal=True,
         window_left=-1,
         logits_soft_cap=None,
@@ -383,12 +383,12 @@ _SM100_TABLE = [
     ("soft-cap", [128], [16384], dict(logits_soft_cap=30.0), "fa2"),
     ("custom-mask", [128], [16384], dict(custom_mask=True), "fa2"),
     ("sinks", [128], [16384], dict(use_sinks=True), "fa2"),
-    ("fp8-kv", [128], [16384], dict(kv_dtype=torch.float8_e4m3fn), "fa2"),
+    ("fp8-kv", [128], [16384], dict(kv_data_type=torch.float8_e4m3fn), "fa2"),
     (
         "fp16",
         [128],
         [16384],
-        dict(q_dtype=torch.float16, kv_dtype=torch.float16),
+        dict(q_data_type=torch.float16, kv_data_type=torch.float16),
         "fa2",
     ),
     ("page32", [128], [16384], dict(page_size=32), "fa2"),
@@ -811,8 +811,8 @@ def test_sm100_cudnn_region_against_the_legacy_predicate(monkeypatch):
                 head_dim_vo=head_dim_vo,
                 page_size=page,
                 kv_layout=layout,
-                q_dtype=qd,
-                kv_dtype=kd,
+                q_data_type=qd,
+                kv_data_type=kd,
                 qo_indptr=qo_indptr if host in ("host", "kv-device") else away,
                 kv_seq_lens=kv if host in ("host", "qo-device") else away,
             )
@@ -865,8 +865,8 @@ _OUTSIDE_WITHOUT_THE_GATE = [
     dict(logits_soft_cap=30.0),
     dict(custom_mask=True),
     dict(use_sinks=True),
-    dict(kv_dtype=torch.float8_e4m3fn),
-    dict(q_dtype=torch.float16, kv_dtype=torch.float16),
+    dict(kv_data_type=torch.float8_e4m3fn),
+    dict(q_data_type=torch.float16, kv_data_type=torch.float16),
     dict(page_size=32),
     dict(kv_layout="NHD"),
     dict(head_dim_qk=64, head_dim_vo=64),
@@ -1034,7 +1034,7 @@ def test_policy_never_reads_a_device_tensor(cudnn_qualified):
         ((9, 0), [128], {}, ("fa3", "fa2", "cudnn")),
         ((9, 0), [65], {}, ("fa3", "fa2", "cudnn")),
         ((9, 0), [64], {}, ("fa2", "fa3", "cudnn")),
-        ((9, 0), [64], dict(q_dtype=torch.float8_e4m3fn), ("fa3", "fa2", "cudnn")),
+        ((9, 0), [64], dict(q_data_type=torch.float8_e4m3fn), ("fa3", "fa2", "cudnn")),
         ((10, 3), [128], {}, ("trtllm-gen", "cudnn", "fa2")),
         ((10, 3), [17], {}, ("trtllm-gen", "cudnn", "fa2")),
         ((10, 3), [16], {}, ("fa2", "trtllm-gen", "cudnn")),
@@ -1112,7 +1112,7 @@ def test_resolve_excludes_cake_from_auto_only(monkeypatch):
         num_qo_heads=32,
         num_kv_heads=8,
         head_dim_qk=128,
-        q_dtype=torch.bfloat16,
+        q_data_type=torch.bfloat16,
         page_size=16,
     )
     auto = _resolve(**cfg)
@@ -1135,7 +1135,7 @@ def _resolve_head_dim_256(monkeypatch, cc_major, q_dtype=torch.bfloat16):
         num_qo_heads=32,
         num_kv_heads=8,
         head_dim_qk=256,
-        q_dtype=q_dtype,
+        q_data_type=q_dtype,
         page_size=16,
     )
 
@@ -1209,8 +1209,8 @@ def test_sm90_head_dim_256_is_not_copied(monkeypatch, cudnn_gate_forbidden, q_dt
             [16384],
             head_dim_qk=256,
             head_dim_vo=256,
-            q_dtype=q_dtype,
-            kv_dtype=q_dtype,
+            q_data_type=q_dtype,
+            kv_data_type=q_dtype,
         )
         assert plan_order(resolution.backends, (9, 0), facts) == order
 
@@ -1255,7 +1255,7 @@ def _host_metadata(q_lens, kv_lens, *, width=None, max_q_len=None, page_size=16)
 
 
 _HOST_KW = dict(
-    num_qo_heads=16, num_kv_heads=4, head_dim_qk=128, q_dtype=torch.bfloat16
+    num_qo_heads=16, num_kv_heads=4, head_dim_qk=128, q_data_type=torch.bfloat16
 )
 # One batch per order at 16/4 heads, with the order it gets from the real
 # cuDNN region and the stand-in rule below.
@@ -1428,8 +1428,8 @@ _DEFAULT_FACTS = dict(
     head_dim_qk=128,
     head_dim_vo=128,
     kv_layout="HND",
-    q_dtype=torch.bfloat16,
-    kv_dtype=torch.bfloat16,
+    q_data_type=torch.bfloat16,
+    kv_data_type=torch.bfloat16,
     causal=True,
     window_left=-1,
     logits_soft_cap=None,
@@ -1455,8 +1455,8 @@ _PLAN_ARGUMENTS = {
     "nhd": (dict(kv_layout="NHD"), dict(kv_layout="NHD")),
     "sinks": (dict(use_sinks=True), dict(use_sinks=True)),
     "fp16": (
-        dict(q_dtype=torch.float16),
-        dict(q_dtype=torch.float16, kv_dtype=torch.float16),
+        dict(q_data_type=torch.float16),
+        dict(q_data_type=torch.float16, kv_data_type=torch.float16),
     ),
     "d64": (dict(head_dim_qk=64), dict(head_dim_qk=64, head_dim_vo=64)),
     "heads32/8": (
@@ -1475,7 +1475,7 @@ _PLAN_ARGUMENTS = {
         dict(custom_mask=torch.ones(300 * 4921 + 7 * 100, dtype=torch.bool)),
         dict(custom_mask=True),
     ),
-    "fp8-kv": (dict(kv_dtype=_FP8), dict(kv_dtype=_FP8)),
+    "fp8-kv": (dict(kv_data_type=_FP8), dict(kv_data_type=_FP8)),
     "d192/128": (dict(head_dim_qk=192, head_dim_vo=128), dict(head_dim_qk=192)),
 }
 
@@ -1994,7 +1994,7 @@ def _force_first(monkeypatch, *lead):
         num_qo_heads=_HQ,
         num_kv_heads=_HK,
         head_dim_qk=_HD,
-        q_dtype=torch.bfloat16,
+        q_data_type=torch.bfloat16,
         page_size=_PAGE,
     ).backends
     for name in lead:
@@ -2011,7 +2011,7 @@ def _plan_auto(attn, p, **kwargs):
         num_qo_heads=_HQ,
         num_kv_heads=_HK,
         head_dim_qk=_HD,
-        q_dtype=torch.bfloat16,
+        q_data_type=torch.bfloat16,
         causal=True,
         lse_mode="base2",
         backend="auto",
@@ -2242,7 +2242,7 @@ def test_auto_plan_does_not_read_the_device_back(monkeypatch, first, shape):
         num_qo_heads=_HQ,
         num_kv_heads=_HK,
         head_dim_qk=_HD,
-        q_dtype=torch.bfloat16,
+        q_data_type=torch.bfloat16,
         lse_mode="base2",
     )
     for md in (md2, md1):

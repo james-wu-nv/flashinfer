@@ -134,7 +134,7 @@ Both engines: pass the workspace the engine already shares with its legacy wrapp
 caller-owned: `PagedAttention(workspace_buffer, *, graph_capacity=None, use_cuda_graph=False)` takes a contiguous 1-D
 uint8 or int8 tensor, runs on its device and allocates none of its own; instances sharing a buffer must not run
 concurrently on different streams. The static method `PagedAttention.workspace_requirements(capacity, *, device=None,
-num_qo_heads, num_kv_heads, head_dim_qk, q_dtype, ..., use_cuda_graph=True, backend="auto") -> int` bounds a bucket's
-need: a conservative upper bound in bytes on what the resolvable backends' planners carve out of the buffer for any
-plan within the `GraphCapacity`, not counting each instance's reserved metadata storage or the generated-FA wrapper's
-own 8 MiB int workspace.
+num_qo_heads, num_kv_heads, head_dim_qk, q_data_type, ..., use_cuda_graph=True, backend="auto") -> int` bounds a
+bucket's need: a conservative upper bound in bytes on what the resolvable backends' planners carve out of the buffer
+for any plan within the `GraphCapacity`, not counting each instance's reserved metadata storage or the generated-FA
+wrapper's own 8 MiB int workspace.

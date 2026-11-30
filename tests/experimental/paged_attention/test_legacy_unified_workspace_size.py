@@ -107,7 +107,7 @@ PLAN_KWARGS = dict(
     num_qo_heads=NUM_QO_HEADS,
     num_kv_heads=NUM_KV_HEADS,
     head_dim_qk=HEAD_DIM,
-    q_dtype=torch.float16,
+    q_data_type=torch.float16,
     kv_layout="NHD",
     causal=False,
 )
@@ -120,7 +120,7 @@ def _skip_unless_runnable(backend, **control):
             num_qo_heads=NUM_QO_HEADS,
             num_kv_heads=NUM_KV_HEADS,
             head_dim_qk=HEAD_DIM,
-            q_dtype=torch.float16,
+            q_data_type=torch.float16,
             page_size=PAGE_SIZE,
             kv_layout="NHD",
             causal=False,

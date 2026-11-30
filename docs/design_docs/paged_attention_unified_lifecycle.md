@@ -131,7 +131,7 @@ eagerly from `flashinfer/_paged_attention.py` and exposes the value types
 resolve_paged_attention(
     *, device=None, cc_major=None,
     num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo=None,
-    q_dtype, kv_dtype=None, page_size, kv_layout="HND",
+    q_data_type, kv_data_type=None, page_size, kv_layout="HND",
     causal=True, lse_mode="none", window_left=-1,
     kv_input_form="block_tables",
     logits_soft_cap=None, use_custom_mask=False, use_sinks=False,
@@ -175,7 +175,7 @@ plans over one batch derive once.
 ```python
 PagedAttention(workspace_buffer, *, graph_capacity=None, use_cuda_graph=False)
 .plan(metadata, *, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo=None,
-      q_dtype, kv_dtype=None, kv_layout="HND", causal=True, window_left=-1,
+      q_data_type, kv_data_type=None, kv_layout="HND", causal=True, window_left=-1,
       lse_mode="none", logits_soft_cap=None, custom_mask=None,
       use_sinks=False, fixed_split_size=None, disable_split_kv=False,
       backend="auto") -> PagedAttention
@@ -221,7 +221,7 @@ from flashinfer.prefill import (
 device = torch.device("cuda")
 res = resolve_paged_attention(
     device=device, num_qo_heads=32, num_kv_heads=8, head_dim_qk=128,
-    q_dtype=torch.bfloat16, page_size=16, kv_layout="HND",
+    q_data_type=torch.bfloat16, page_size=16, kv_layout="HND",
     causal=True, lse_mode="base2",
 )
 attn = PagedAttention(engine_workspace)
@@ -233,7 +233,7 @@ for step in scheduler:
         qo_indptr_cpu=qo_indptr_cpu, kv_seq_lens_cpu=kv_seq_lens_cpu,
     )
     attn.plan(md, num_qo_heads=32, num_kv_heads=8, head_dim_qk=128,
-              q_dtype=torch.bfloat16, kv_layout="HND", causal=True,
+              q_data_type=torch.bfloat16, kv_layout="HND", causal=True,
               lse_mode="base2", backend=res)
     for layer in model:
         out, lse = attn.run(q, (k_cache, v_cache), sm_scale=layer.scale)
@@ -248,14 +248,14 @@ cap = GraphCapacity(batch_size=256, total_q_tokens=1024, max_q_len=4,
                     max_kv_len=8192 * 16, page_size=16, table_width=8192)
 attn = PagedAttention(engine_workspace, graph_capacity=cap)
 attn.plan(md0, num_qo_heads=32, num_kv_heads=8, head_dim_qk=128,
-          q_dtype=torch.bfloat16, kv_layout="HND", causal=True,
+          q_data_type=torch.bfloat16, kv_layout="HND", causal=True,
           lse_mode="base2", backend=res)          # freezes backend + semantics
 g = torch.cuda.CUDAGraph()
 with torch.cuda.graph(g):
     attn.run(q_buf, (k_cache, v_cache), out=out_buf, lse=lse_buf)
 for step in scheduler:
     attn.plan(md_step, num_qo_heads=32, num_kv_heads=8, head_dim_qk=128,
-              q_dtype=torch.bfloat16, kv_layout="HND", causal=True,
+              q_data_type=torch.bfloat16, kv_layout="HND", causal=True,
               lse_mode="base2", backend=res)      # only the batch changes
     g.replay()
 ```
@@ -389,7 +389,7 @@ flashinfer/
 `plan()` runs these phases (`_controller.PagedAttentionController.plan`):
 
 1. Validate the metadata object and its device, normalize `head_dim_vo`,
-   `kv_dtype`, `logits_soft_cap`, check the head counts and head dims,
+   `kv_data_type`, `logits_soft_cap`, check the head counts and head dims,
    `kv_layout`, `window_left`, `lse_mode`, the custom mask, and the causal
    envelope when `causal=True`. The head counts and the head dims get one
    check each (`_expect_heads`: positive host ints, `num_qo_heads` divisible
@@ -1102,7 +1102,7 @@ The controller checks (`_controller.run`):
   strided `q`); no backend declares it.
 - `kv_cache`: a `(k_cache, v_cache)` pair, each 4-D in the planned layout
   (`HND`: `(pages, H, page_size, D)`; `NHD`: `(pages, page_size, H, D)`), with
-  the planned `kv_dtype` and a unit stride along the head dim. A transposed
+  the planned `kv_data_type` and a unit stride along the head dim. A transposed
   pair gets a hint naming the layout. fa3, trtllm-gen and cake read V with
   K's strides and reject a pair whose strides differ; fa2 and cuDNN walk each
   pool by its own strides.
@@ -1111,7 +1111,7 @@ The controller checks (`_controller.run`):
   `lse_mode != "none"`.
 - Every tensor on the instance's device.
 - `sm_scale`: positive finite host float, default `1 / sqrt(head_dim_qk)`.
-- `k_scale`, `v_scale`: positive finite host floats, with any `kv_dtype`
+- `k_scale`, `v_scale`: positive finite host floats, with any `kv_data_type`
   (dequantization scales of an fp8 cache, multipliers of a float cache; see
   "K / V scales" under Feature axes).
 - `sinks`: required iff the plan declared `use_sinks=True`; contiguous fp32
@@ -1321,7 +1321,7 @@ time, and frozen by the first graph-mode plan:
   `disable_split_kv` is graph-safe (the split is off for every plan) and
   frozen by the first plan. What the controls guarantee and what they do
   not is known limitation M24.
-- fp8 KV cache: `kv_dtype=torch.float8_e4m3fn` or `torch.float8_e5m2` with
+- fp8 KV cache: `kv_data_type=torch.float8_e4m3fn` or `torch.float8_e5m2` with
   an f16/bf16 q, declared for fa2 only (e5m2 measured on B200 against the
   oracle on the dequantized cache, same error magnitude as e4m3; see the
   `_capabilities.py` comment). `k_scale` / `v_scale` are per-tensor host

@@ -55,7 +55,7 @@ def _skip_unless_runnable(p, backend):
             num_qo_heads=p["num_qo_heads"],
             num_kv_heads=p["num_kv_heads"],
             head_dim_qk=p["head_dim_qk"],
-            q_dtype=p["dtype"],
+            q_data_type=p["dtype"],
             page_size=p["page_size"],
             causal=True,
             lse_mode="base2",
@@ -442,7 +442,7 @@ def _plan(p, backend, **plan_kw):
         num_qo_heads=p["num_qo_heads"],
         num_kv_heads=p["num_kv_heads"],
         head_dim_qk=p["head_dim_qk"],
-        q_dtype=p["dtype"],
+        q_data_type=p["dtype"],
         kv_layout=p.get("kv_layout", "HND"),
         lse_mode="base2",
         backend=backend,
@@ -611,7 +611,7 @@ def test_auto_runs_a_fused_qkv_query_on_the_leading_candidate(
     )
     plan_kw = dict(
         head_dim_qk=p["head_dim_qk"],
-        q_dtype=p["dtype"],
+        q_data_type=p["dtype"],
         lse_mode="base2",
         backend="auto",
         **heads,
@@ -787,7 +787,7 @@ def test_capacity_width_block_table_graph_mode(backend):
         num_qo_heads=p["num_qo_heads"],
         num_kv_heads=p["num_kv_heads"],
         head_dim_qk=p["head_dim_qk"],
-        q_dtype=p["dtype"],
+        q_data_type=p["dtype"],
         lse_mode="base2",
         backend=backend,
     )

@@ -176,8 +176,8 @@ def resolve_paged_attention(
     num_kv_heads: int,
     head_dim_qk: int,
     head_dim_vo: Optional[int] = None,
-    q_dtype: torch.dtype,
-    kv_dtype: Optional[torch.dtype] = None,
+    q_data_type: torch.dtype,
+    kv_data_type: Optional[torch.dtype] = None,
     page_size: int,
     kv_layout: str = "HND",
     causal: bool = True,
@@ -257,8 +257,8 @@ def resolve_paged_attention(
         num_kv_heads=num_kv_heads,
         head_dim_qk=head_dim_qk,
         head_dim_vo=head_dim_vo,
-        q_dtype=q_dtype,
-        kv_dtype=kv_dtype,
+        q_data_type=q_data_type,
+        kv_data_type=kv_data_type,
         page_size=page_size,
         kv_layout=kv_layout,
         causal=causal,
@@ -282,7 +282,7 @@ class PagedAttention:
     Usage (engine-shaped; see ``examples/experimental/paged_attention.py``)::
 
         res = resolve_paged_attention(cc_major=9, num_qo_heads=8, num_kv_heads=2,
-                                      head_dim_qk=128, q_dtype=torch.bfloat16,
+                                      head_dim_qk=128, q_data_type=torch.bfloat16,
                                       page_size=16, lse_mode="base2")
         # ... engine allocates its KV pool in res.kv_layout, sets dtypes ...
         workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
@@ -292,7 +292,7 @@ class PagedAttention:
                                               page_size=16, max_q_len=..., max_kv_len=...,
                                               qo_indptr_cpu=..., kv_seq_lens_cpu=...)
             attn.plan(md, num_qo_heads=8, num_kv_heads=2, head_dim_qk=128,
-                      q_dtype=torch.bfloat16, causal=True, lse_mode="base2",
+                      q_data_type=torch.bfloat16, causal=True, lse_mode="base2",
                       backend=res)          # pinned candidate set (or a string)
             for layer in model:
                 out, lse = attn.run(q, (k_cache, v_cache), sm_scale=layer.scale)
@@ -305,18 +305,18 @@ class PagedAttention:
                             max_kv_len=8192 * 16, page_size=16, table_width=8192)
         nbytes = PagedAttention.workspace_requirements(
             cap, device=device, num_qo_heads=8, num_kv_heads=2, head_dim_qk=128,
-            q_dtype=torch.bfloat16)          # scratch every plan in cap fits
+            q_data_type=torch.bfloat16)          # scratch every plan in cap fits
         attn = PagedAttention(torch.empty(nbytes, dtype=torch.uint8, device=device),
                               graph_capacity=cap)
         attn.plan(md0, num_qo_heads=8, num_kv_heads=2, head_dim_qk=128,
-                  q_dtype=torch.bfloat16, causal=True, lse_mode="base2",
+                  q_data_type=torch.bfloat16, causal=True, lse_mode="base2",
                   backend=res)                           # freezes backend + semantics
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             attn.run(q_buf, (k_cache, v_cache), out=out_buf, lse=lse_buf)
         for step in engine:
             attn.plan(md_step, num_qo_heads=8, num_kv_heads=2, head_dim_qk=128,
-                      q_dtype=torch.bfloat16, causal=True, lse_mode="base2",
+                      q_data_type=torch.bfloat16, causal=True, lse_mode="base2",
                       backend=res)   # only the batch changes; must fit ``cap``
             g.replay()
     """
@@ -389,8 +389,8 @@ class PagedAttention:
         num_kv_heads: int,
         head_dim_qk: int,
         head_dim_vo: Optional[int] = None,
-        q_dtype: torch.dtype,
-        kv_dtype: Optional[torch.dtype] = None,
+        q_data_type: torch.dtype,
+        kv_data_type: Optional[torch.dtype] = None,
         kv_layout: str = "HND",
         causal: bool = True,
         lse_mode: Optional[str] = None,
@@ -478,8 +478,8 @@ class PagedAttention:
             num_kv_heads=num_kv_heads,
             head_dim_qk=head_dim_qk,
             head_dim_vo=head_dim_vo,
-            q_dtype=q_dtype,
-            kv_dtype=kv_dtype,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
             kv_layout=kv_layout,
             causal=causal,
             lse_mode=lse_mode,
@@ -502,8 +502,8 @@ class PagedAttention:
         num_kv_heads: int,
         head_dim_qk: int,
         head_dim_vo: Optional[int] = None,
-        q_dtype: torch.dtype,
-        kv_dtype: Optional[torch.dtype] = None,
+        q_data_type: torch.dtype,
+        kv_data_type: Optional[torch.dtype] = None,
         kv_layout: str = "HND",
         causal: bool = True,
         window_left: int = -1,
@@ -523,8 +523,8 @@ class PagedAttention:
           carries the device tensors, the required host maxes and the optional
           CPU mirrors; construction validates once, so plan() is zero-sync and
           several plans over the same batch derive their metadata once.
-        - ``num_qo_heads / num_kv_heads / head_dim_qk / head_dim_vo / q_dtype /
-          kv_dtype / kv_layout``: the static model configuration.  The head
+        - ``num_qo_heads / num_kv_heads / head_dim_qk / head_dim_vo / q_data_type /
+          kv_data_type / kv_layout``: the static model configuration.  The head
           counts and head dims must be positive Python ints, whatever
           ``backend`` is (a ``bool`` or a numpy integer raises
           ``ValueError``); so must the metadata's ``page_size``,
@@ -636,8 +636,8 @@ class PagedAttention:
             num_kv_heads=num_kv_heads,
             head_dim_qk=head_dim_qk,
             head_dim_vo=head_dim_vo,
-            q_dtype=q_dtype,
-            kv_dtype=kv_dtype,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
             kv_layout=kv_layout,
             causal=causal,
             window_left=window_left,
@@ -705,7 +705,7 @@ class PagedAttention:
           layers with different scales.
         - ``k_scale`` / ``v_scale``: per-tensor scales of the K and V caches,
           positive host floats so the call stays sync-free; an omitted scale
-          means no scaling (1.0).  For an fp8 ``kv_dtype`` they are the
+          means no scaling (1.0).  For an fp8 ``kv_data_type`` they are the
           dequantization scales (``real = fp8_value * scale``); for a fp16 /
           bf16 cache they multiply K and V (the legacy wrapper's semantics),
           which every backend applies alike: ``k_scale`` folds into the

@@ -66,8 +66,8 @@ class _PlanFacts:
     head_dim_vo: int
     page_size: int
     kv_layout: str
-    q_dtype: torch.dtype
-    kv_dtype: torch.dtype
+    q_data_type: torch.dtype
+    kv_data_type: torch.dtype
     causal: bool
     window_left: int
     logits_soft_cap: Optional[float]
@@ -148,7 +148,7 @@ def ordered_sm90_backends(facts: _PlanFacts) -> Tuple[str, ...]:
     admission on H100 (head dim 256, where cuDNN is not a candidate of this
     API) is not copied.
     """
-    if facts.max_q_len <= 64 and facts.q_dtype not in _FP8:
+    if facts.max_q_len <= 64 and facts.q_data_type not in _FP8:
         return _prefer("fa2", "fa3", "cudnn")
     return _prefer("fa3", "fa2", "cudnn")
 
@@ -295,7 +295,7 @@ def _in_sm100_cudnn_region(facts: _PlanFacts) -> bool:
         return False
     if not (
         facts.kv_layout == "HND"
-        and facts.q_dtype == facts.kv_dtype == torch.bfloat16
+        and facts.q_data_type == facts.kv_data_type == torch.bfloat16
         and facts.head_dim_qk == facts.head_dim_vo == 128
         and 8 <= hq <= 64
         and hq % hk == 0

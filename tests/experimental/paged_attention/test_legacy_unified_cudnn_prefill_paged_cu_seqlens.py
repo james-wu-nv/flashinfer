@@ -103,7 +103,7 @@ def test_cudnn_paged_prefill_token_offsets_match_legacy(
             num_qo_heads=num_qo_heads,
             num_kv_heads=num_kv_heads,
             head_dim_qk=head_dim,
-            q_dtype=torch.bfloat16,
+            q_data_type=torch.bfloat16,
             page_size=page_size,
             kv_layout="HND",
             causal=causal,
@@ -197,7 +197,7 @@ def test_cudnn_paged_prefill_token_offsets_match_legacy(
             num_qo_heads=num_qo_heads,
             num_kv_heads=num_kv_heads,
             head_dim_qk=head_dim,
-            q_dtype=torch.bfloat16,
+            q_data_type=torch.bfloat16,
             kv_layout="HND",
             causal=causal,
             lse_mode="none",  # legacy return_lse=False

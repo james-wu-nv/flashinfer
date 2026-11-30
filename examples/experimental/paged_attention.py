@@ -61,7 +61,7 @@ cfg = dict(
     num_qo_heads=H_QO,
     num_kv_heads=H_KV,
     head_dim_qk=D,
-    q_dtype=torch.bfloat16,
+    q_data_type=torch.bfloat16,
     causal=True,
     lse_mode="base2",
 )
@@ -73,7 +73,7 @@ res = resolve_paged_attention(
     num_qo_heads=H_QO,
     num_kv_heads=H_KV,
     head_dim_qk=D,
-    q_dtype=torch.bfloat16,
+    q_data_type=torch.bfloat16,
     page_size=PAGE,
     causal=True,
     lse_mode="base2",

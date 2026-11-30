@@ -196,8 +196,8 @@ def resolve_paged_attention(
     num_kv_heads: int,
     head_dim_qk: int,
     head_dim_vo: Optional[int] = None,
-    q_dtype: torch.dtype,
-    kv_dtype: Optional[torch.dtype] = None,
+    q_data_type: torch.dtype,
+    kv_data_type: Optional[torch.dtype] = None,
     page_size: int,
     kv_layout: str = "HND",
     causal: bool = True,
@@ -242,8 +242,8 @@ def resolve_paged_attention(
     """
     if head_dim_vo is None:
         head_dim_vo = head_dim_qk
-    if kv_dtype is None:
-        kv_dtype = q_dtype
+    if kv_data_type is None:
+        kv_data_type = q_data_type
     dev, cc_major, cc_minor, device_index = _bind_device(device, cc_major)
     _expect_heads(num_qo_heads, num_kv_heads)
     _expect_head_dims(head_dim_qk, head_dim_vo)
@@ -282,8 +282,8 @@ def resolve_paged_attention(
         cap = CAPABILITIES[name]
         reason = cap.rejection_reason(
             cc_major=cc_major,
-            q_dtype=q_dtype,
-            kv_dtype=kv_dtype,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
             head_dim_qk=head_dim_qk,
             head_dim_vo=head_dim_vo,
             page_size=page_size,
@@ -322,8 +322,8 @@ def resolve_paged_attention(
             num_kv_heads,
             head_dim_qk,
             head_dim_vo,
-            q_dtype,
-            kv_dtype,
+            q_data_type,
+            kv_data_type,
             page_size,
             kv_layout,
             causal,

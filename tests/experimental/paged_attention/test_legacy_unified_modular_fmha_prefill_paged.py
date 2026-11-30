@@ -91,7 +91,7 @@ LEGACY_MAP = [
         "tests/attention/test_modular_fmha_prefill_paged.py::test_paged_wrapper_mixed_v_dtype_bitwise_vs_ragged",
         ["test_paged_wrapper_mixed_v_dtype_bitwise_vs_ragged"],
         "unsupported-by-design",
-        "xfail: no modular cute-dsl backend, and one kv_dtype per plan (no fp8 V with "
+        "xfail: no modular cute-dsl backend, and one kv_data_type per plan (no fp8 V with "
         "a bf16 K) (API limits)",
     ),
     (
@@ -218,7 +218,8 @@ def test_paged_wrapper_fp8_bitwise_vs_ragged_wrapper(page_size):
 def test_paged_wrapper_mixed_v_dtype_bitwise_vs_ragged(page_size):
     _skip_unless_sm100()
     pytest.xfail(
-        NO_BACKEND_XFAIL + "; a plan has one kv_dtype (no fp8 V with a bf16 K) either"
+        NO_BACKEND_XFAIL
+        + "; a plan has one kv_data_type (no fp8 V with a bf16 K) either"
     )
 
 

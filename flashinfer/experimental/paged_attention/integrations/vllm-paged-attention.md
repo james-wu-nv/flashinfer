@@ -74,7 +74,7 @@ bf16 Q over an fp8 cache) moves only where section 1 does not name `"trtllm-gen"
 +    GraphCapacity, PagedAttention, PagedAttentionMetadata, resolve_paged_attention)
 +self._prefill_cfg = dict(                   # __init__; shared by resolve and plan()
 +    num_qo_heads=self.num_qo_heads, num_kv_heads=self.num_kv_heads, head_dim_qk=self.head_dim,  # :1100-1105
-+    q_dtype=self.q_data_type_prefill, kv_dtype=self.kv_cache_dtype,      # :1151, :1137-1145
++    q_data_type=self.q_data_type_prefill, kv_data_type=self.kv_cache_dtype,      # :1151, :1137-1145
 +    kv_layout=get_flashinfer_layout_string(self.kv_cache_layout),
 +    window_left=self.window_left, logits_soft_cap=self.logits_soft_cap,  # :1241-1242
 +    disable_split_kv=self.disable_split_kv)  # VLLM_BATCH_INVARIANT (:1046-1053); see "Costs"

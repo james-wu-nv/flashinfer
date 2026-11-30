@@ -65,7 +65,7 @@ def _resolve_unified_prefill(self, model_runner):   # (eager, graph) Resolutions
         return None
     self.prefill_plan_args = dict(                               # every plan() passes exactly these
         num_qo_heads=upd.num_qo_heads, num_kv_heads=upd.num_kv_heads, head_dim_qk=upd.head_dim,
-        head_dim_vo=cfg.v_head_dim, q_dtype=upd.q_data_type, kv_dtype=upd.data_type, kv_layout="NHD",
+        head_dim_vo=cfg.v_head_dim, q_data_type=upd.q_data_type, kv_data_type=upd.data_type, kv_layout="NHD",
         causal=True)                                             # no window, no soft cap: the defaults
     resolve = partial(resolve_paged_attention, device=self.workspace_buffer.device, page_size=1, lse_mode="none",
                       kv_input_form="page_indices", backend=self.prefill_backend, **self.prefill_plan_args)  # "fa2"

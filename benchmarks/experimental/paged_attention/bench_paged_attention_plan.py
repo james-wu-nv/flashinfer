@@ -239,7 +239,7 @@ def bench_cell(
         num_qo_heads=hq,
         num_kv_heads=hk,
         head_dim_qk=HEAD_DIM,
-        q_dtype=DTYPE,
+        q_data_type=DTYPE,
         kv_layout="HND",
         causal=True,
         lse_mode=lse_mode,
