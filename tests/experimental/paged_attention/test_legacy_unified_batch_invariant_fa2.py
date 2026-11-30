@@ -111,7 +111,7 @@ def test_batch_prefill_tensor_cores(
             page_size=page_size,
             kv_layout=kv_layout,
             causal=False,
-            need_lse=True,
+            lse_mode="base2",
             kv_input_form="page_indices",
             backend="fa2",
             **control,

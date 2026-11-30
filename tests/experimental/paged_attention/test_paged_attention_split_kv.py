@@ -369,7 +369,7 @@ def test_split_kv_control_excludes_the_other_backends(control):
         head_dim_qk=128,
         q_dtype=torch.bfloat16,
         page_size=16,
-        need_lse=True,
+        lse_mode="base2",
     )
     plain = resolve_paged_attention(**resolve_kw)
     res = resolve_paged_attention(**resolve_kw, **control)
@@ -397,7 +397,7 @@ def test_split_kv_control_is_part_of_the_pinned_resolution():
         head_dim_qk=128,
         q_dtype=torch.bfloat16,
         page_size=16,
-        need_lse=True,
+        lse_mode="base2",
     )
     plain = resolve_paged_attention(**resolve_kw)
     pinned = resolve_paged_attention(**resolve_kw, fixed_split_size=8)

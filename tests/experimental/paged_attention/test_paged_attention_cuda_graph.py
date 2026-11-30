@@ -737,10 +737,9 @@ def test_csr_page_size_1_graph_instance_reserves_no_dense_table():
         resolve_paged_attention(
             device=dev,
             page_size=1,
-            need_lse=True,
             kv_input_form="page_indices",
             backend="fa2",
-            **{k: v for k, v in semantic.items() if k not in ("causal", "lse_mode")},
+            **semantic,
         )
     except ValueError as e:
         pytest.skip(f"fa2 not runnable here: {e}")

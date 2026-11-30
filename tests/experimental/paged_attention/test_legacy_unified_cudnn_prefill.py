@@ -88,7 +88,7 @@ def test_cudnn_prefill(
             page_size=page_size,
             kv_layout="HND",
             causal=causal,
-            need_lse=False,
+            lse_mode="none",
             backend="cudnn",
         )
     except ValueError as e:
@@ -265,7 +265,7 @@ def test_cudnn_prefill_fp8(
             page_size=page_size,
             kv_layout="NHD",
             causal=causal,
-            need_lse=return_lse,
+            lse_mode="base2" if return_lse else "none",
             backend="cudnn",
         )
     pytest.xfail(

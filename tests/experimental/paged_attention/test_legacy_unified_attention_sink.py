@@ -99,10 +99,10 @@ def test_attention_sink(
             page_size=1,
             kv_layout="NHD",
             causal=causal,
-            need_lse=False,
+            lse_mode="none",
             window_left=window_left,
             kv_input_form="page_indices",
-            sinks=True,
+            use_sinks=True,
             backend=backend,
         )
     except ValueError as e:
@@ -291,10 +291,10 @@ def test_attention_sink_incremental_generation(
             page_size=1,
             kv_layout="NHD",
             causal=causal,
-            need_lse=False,
+            lse_mode="none",
             window_left=window_left,
             kv_input_form="page_indices",
-            sinks=True,
+            use_sinks=True,
             backend=backend,
         )
     except ValueError as e:
@@ -529,10 +529,10 @@ def test_attention_sink_chunk_prefill(
             page_size=1,
             kv_layout="NHD",
             causal=causal,
-            need_lse=False,
+            lse_mode="none",
             window_left=window_left,
             kv_input_form="page_indices",
-            sinks=True,
+            use_sinks=True,
             backend=backend,
         )
     except ValueError as e:
@@ -741,10 +741,10 @@ def test_attention_sink_varlen(
             page_size=1,
             kv_layout="NHD",
             causal=causal,
-            need_lse=False,
+            lse_mode="none",
             window_left=window_left,
             kv_input_form="page_indices",
-            sinks=True,
+            use_sinks=True,
             backend=backend,
         )
     except ValueError as e:

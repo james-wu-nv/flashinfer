@@ -91,8 +91,8 @@ bf16 Q over an fp8 cache) moves only where section 1 does not name `"trtllm-gen"
 +for causal in causals if engine_ok else ():
 +    try:
 +        self._prefill_res[causal] = resolve_paged_attention(
-+            device=self.device, page_size=self.page_size, causal=causal, need_lse=False,
-+            sinks=self.has_sinks, backend=backend_for(causal), **self._prefill_cfg)
++            device=self.device, page_size=self.page_size, causal=causal, lse_mode="none",
++            use_sinks=self.has_sinks, backend=backend_for(causal), **self._prefill_cfg)
 +    except ValueError as e:                  # carries each evaluated backend's reason
 +        logger.info_once("unified prefill off (causal=%s): %s", causal, e)
 +self._prefill_attn, self._prefill_attn_cudagraph = None, {}   # eager instance (lazy); FULL-graph buckets

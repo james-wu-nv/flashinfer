@@ -76,7 +76,7 @@ res = resolve_paged_attention(
     q_dtype=torch.bfloat16,
     page_size=PAGE,
     causal=True,
-    need_lse=True,
+    lse_mode="base2",
 )
 print(res.explain(), "\n")
 

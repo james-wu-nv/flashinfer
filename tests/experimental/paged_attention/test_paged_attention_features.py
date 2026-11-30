@@ -66,7 +66,7 @@ def _resolve_kw(p, **extra):
         kv_dtype=p.get("kv_dtype"),
         page_size=p["page_size"],
         kv_layout=p.get("kv_layout", "HND"),
-        need_lse=True,
+        lse_mode="base2",
     )
     kw.update(extra)
     return kw
@@ -282,7 +282,7 @@ def _tree_problem(seed, *, prefix_lens, depth=2, branch=2):
 @pytest.mark.parametrize("backend", ["fa2"])
 def test_custom_mask_tree(backend):
     p = _tree_problem(97, prefix_lens=[40, 3, 77])
-    _skip_unless_runnable(p, backend, custom_mask=True)
+    _skip_unless_runnable(p, backend, use_custom_mask=True)
     _, out, lse = _run(p, backend, custom_mask=p["custom_mask"])
     ref_out, ref_lse = _reference(p, custom_mask=p["custom_mask"])
     _assert_matches(out, lse, ref_out, ref_lse)
@@ -314,7 +314,7 @@ def test_custom_mask_tree(backend):
 def test_custom_mask_is_anded_with_the_envelope():
     """An all-True mask cannot widen causal / window: equals the plain plan."""
     p = make_problem(seed=101, **_SHAPE)
-    _skip_unless_runnable(p, "fa2", custom_mask=True, window_left=16)
+    _skip_unless_runnable(p, "fa2", use_custom_mask=True, window_left=16)
     q_lens = p["qo_indptr_cpu"].diff().to(torch.int64)
     numel = int((q_lens * p["kv_seq_lens_cpu"].to(torch.int64)).sum())
     ones = torch.ones(numel, dtype=torch.bool, device=p["device"])
@@ -333,7 +333,7 @@ def test_custom_mask_plan_is_sync_free():
     the envelope is computed from the device metadata and the wrapper packs
     the mask from host-computed indptrs (ledger M6; the plan() contract)."""
     p = make_problem(seed=107, **_SHAPE)
-    _skip_unless_runnable(p, "fa2", custom_mask=True, window_left=16)
+    _skip_unless_runnable(p, "fa2", use_custom_mask=True, window_left=16)
     dev = torch.device(p["device"])
     q_lens = p["qo_indptr_cpu"].diff().to(torch.int64)
     numel = int((q_lens * p["kv_seq_lens_cpu"].to(torch.int64)).sum())
@@ -356,7 +356,7 @@ def test_custom_mask_plan_is_sync_free():
 
 def test_custom_mask_contract():
     p = make_problem(seed=103, **_SHAPE)
-    _skip_unless_runnable(p, "fa2", custom_mask=True)
+    _skip_unless_runnable(p, "fa2", use_custom_mask=True)
     q_lens = p["qo_indptr_cpu"].diff().to(torch.int64)
     numel = int((q_lens * p["kv_seq_lens_cpu"].to(torch.int64)).sum())
     dev = torch.device(p["device"])
@@ -407,7 +407,7 @@ def _sinks(p, seed=0):
 def test_attention_sinks(backend, causal, window_left, lse_mode):
     p = make_problem(seed=107 + window_left + 3 * causal, **_SHAPE)
     _skip_unless_runnable(
-        p, backend, causal=causal, window_left=window_left, sinks=True
+        p, backend, causal=causal, window_left=window_left, use_sinks=True
     )
     sinks = _sinks(p)
     _, out, lse = _run(
@@ -441,7 +441,7 @@ def test_attention_sinks(backend, causal, window_left, lse_mode):
 def test_attention_sinks_are_a_per_run_value(backend):
     """One plan, two run() calls with different sinks (per-layer values)."""
     p = make_problem(seed=113, **_SHAPE)
-    _skip_unless_runnable(p, backend, sinks=True)
+    _skip_unless_runnable(p, backend, use_sinks=True)
     attn = PagedAttention(scratch_workspace(torch.device(p["device"])))
     attn.plan(make_metadata(p), backend=backend, **_plan_kw(p, use_sinks=True))
     for seed in (1, 2):
@@ -458,7 +458,7 @@ def test_attention_sinks_with_kv_scales(backend, dtype):
     variant's sm_scale argument, whose run() has no k_scale; trtllm-gen and
     cake take bmm1 / bmm2), and v_scale multiplies the sink-weighted output."""
     p = make_problem(seed=117, **dict(_SHAPE, dtype=dtype))
-    _skip_unless_runnable(p, backend, sinks=True)
+    _skip_unless_runnable(p, backend, use_sinks=True)
     sinks = _sinks(p, seed=5)
     p["k_scale"], p["v_scale"] = 0.5, 2.0
     _, out, lse = _run(p, backend, use_sinks=True, sinks=sinks)
@@ -473,14 +473,14 @@ def test_attention_sinks_with_kv_scales(backend, dtype):
 
 def test_sinks_contract():
     p = make_problem(seed=127, **_SHAPE)
-    _skip_unless_runnable(p, "fa2", sinks=True)
+    _skip_unless_runnable(p, "fa2", use_sinks=True)
     dev = torch.device(p["device"])
     sinks = _sinks(p)
     kv = (p["k_cache"], p["v_cache"])
     # cuDNN is excluded at resolve, with the reason
     with pytest.raises(ValueError, match="attention sinks not supported"):
-        resolve_paged_attention(backend="cudnn", **_resolve_kw(p, sinks=True))
-    res = resolve_paged_attention(backend="auto", **_resolve_kw(p, sinks=True))
+        resolve_paged_attention(backend="cudnn", **_resolve_kw(p, use_sinks=True))
+    res = resolve_paged_attention(backend="auto", **_resolve_kw(p, use_sinks=True))
     assert "cudnn" not in res.backends
     assert res.excluded["cudnn"] == "attention sinks not supported"
     attn = PagedAttention(scratch_workspace(dev))
@@ -513,7 +513,7 @@ def test_sinks_with_soft_cap_is_a_typed_rejection_on_fa():
     with the typed signal, `auto` reports every reason, an explicit backend
     raises."""
     p = make_problem(seed=131, **_SHAPE)
-    _skip_unless_runnable(p, "fa2", sinks=True)
+    _skip_unless_runnable(p, "fa2", use_sinks=True)
     attn = PagedAttention(scratch_workspace(torch.device(p["device"])))
     md = make_metadata(p)
     kw = _plan_kw(p, use_sinks=True, logits_soft_cap=30.0)
@@ -545,7 +545,7 @@ def test_sink_kernels_are_specialized_per_head_dim():
     outs = []
     for seed, d in ((131, 64), (132, 128)):
         p = make_problem(seed=seed, **dict(_SHAPE, head_dim_qk=d))
-        _skip_unless_runnable(p, "fa2", sinks=True)
+        _skip_unless_runnable(p, "fa2", use_sinks=True)
         sinks = _sinks(p, seed)
         attn = PagedAttention(scratch_workspace(torch.device(p["device"])))
         attn.plan(make_metadata(p), backend="fa2", **_plan_kw(p, use_sinks=True))
@@ -632,7 +632,7 @@ def test_attention_sinks_with_fp8_kv(kv_dtype, head_dim):
     p = make_problem(
         seed=140 + head_dim, **dict(_SHAPE, head_dim_qk=head_dim), kv_dtype=kv_dtype
     )
-    _skip_unless_runnable(p, "fa2", sinks=True)
+    _skip_unless_runnable(p, "fa2", use_sinks=True)
     sinks = _sinks(p, 3)
     attn, out, lse = _run(p, "fa2", sinks=sinks, use_sinks=True)
     assert attn.backend == "fa2"

@@ -98,10 +98,10 @@ def workspace_requirements(
     kv_dtype: Optional[torch.dtype] = None,
     kv_layout: str = "HND",
     causal: bool = True,
-    need_lse: bool = True,
+    lse_mode: Optional[str] = None,
     window_left: int = -1,
     logits_soft_cap: Optional[float] = None,
-    custom_mask: bool = False,
+    use_custom_mask: bool = False,
     use_sinks: bool = False,
     fixed_split_size: Optional[int] = None,
     disable_split_kv: bool = False,
@@ -127,6 +127,11 @@ def workspace_requirements(
         dev = torch.device("cuda", torch.cuda.current_device())
     head_dim_vo = head_dim_vo if head_dim_vo is not None else head_dim_qk
     kv_dtype = kv_dtype if kv_dtype is not None else q_dtype
+    # None bounds plans with and without an LSE output.  The base changes
+    # neither a bound nor the candidate set, so any LSE mode stands for it.
+    if lse_mode is not None:
+        _expect_lse_mode(lse_mode)
+    need_lse = lse_mode != "none"
     _expect_split_kv_control(fixed_split_size, disable_split_kv)
     _expect(
         fixed_split_size is None or not use_cuda_graph,
@@ -148,12 +153,12 @@ def workspace_requirements(
             page_size=capacity.page_size,
             kv_layout=kv_layout,
             causal=causal,
-            need_lse=need_lse,
+            lse_mode="base2" if need_lse else "none",
             window_left=window_left,
             kv_input_form=capacity.kv_input_form,
             logits_soft_cap=logits_soft_cap,
-            custom_mask=custom_mask,
-            sinks=use_sinks,
+            use_custom_mask=use_custom_mask,
+            use_sinks=use_sinks,
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
             backend=backend,
@@ -449,12 +454,12 @@ class PagedAttentionController:
                 page_size=metadata.page_size,
                 kv_layout=kv_layout,
                 causal=causal,
-                need_lse=need_lse,
+                lse_mode=lse_mode,
                 window_left=window_left,
                 kv_input_form=kv_input_form,
                 logits_soft_cap=logits_soft_cap,
-                custom_mask=custom_mask is not None,
-                sinks=use_sinks,
+                use_custom_mask=custom_mask is not None,
+                use_sinks=use_sinks,
                 fixed_split_size=fixed_split_size,
                 disable_split_kv=disable_split_kv,
                 backend=backend,

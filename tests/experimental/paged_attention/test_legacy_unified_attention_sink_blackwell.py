@@ -77,8 +77,8 @@ def test_blackwell_trtllm_gen_context_attention_sink(
             page_size=page_size,
             kv_layout="HND",
             causal=True,
-            need_lse=False,
-            sinks=True,
+            lse_mode="none",
+            use_sinks=True,
             backend=backend,
         )
     except ValueError as e:

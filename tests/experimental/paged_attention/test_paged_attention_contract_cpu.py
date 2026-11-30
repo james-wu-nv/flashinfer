@@ -83,7 +83,7 @@ _BASE = dict(
     head_dim_qk=128,
     q_dtype=torch.bfloat16,
     page_size=16,
-    need_lse=True,
+    lse_mode="base2",
 )
 
 
@@ -109,8 +109,8 @@ KEY_KW = dict(
     window_left=-1,
     kv_input_form="block_tables",
     logits_soft_cap=None,
-    custom_mask=False,
-    sinks=False,
+    use_custom_mask=False,
+    use_sinks=False,
     fixed_split_size=None,
     disable_split_kv=False,
     max_q_len=None,
@@ -132,8 +132,8 @@ KEY_DRIFT = dict(
     window_left=0,
     kv_input_form="page_indices",
     logits_soft_cap=30.0,
-    custom_mask=True,
-    sinks=True,
+    use_custom_mask=True,
+    use_sinks=True,
     fixed_split_size=16,
     disable_split_kv=True,
     max_q_len=4,
@@ -180,8 +180,10 @@ def test_resolve_config_key_detects_single_field_drift(field):
 def test_every_semantic_plan_kwarg_is_part_of_the_key():
     """A plan() kwarg (soft-cap, sinks, ...) that is not in the key would let
     a pinned Resolution silently accept a different configuration."""
-    # plan() speaks lse_mode / use_sinks; the key stores need_lse / sinks
-    renamed = {"lse_mode": "need_lse", "use_sinks": "sinks"}
+    # plan() and resolve() speak lse_mode, the key stores whether an LSE is
+    # requested; plan() takes the custom_mask tensor, which resolve() and the
+    # key declare as use_custom_mask
+    renamed = {"lse_mode": "need_lse", "custom_mask": "use_custom_mask"}
     key_params = set(inspect.signature(resolve_config_key).parameters)
     for plan in (PagedAttentionController.plan, PagedAttention.plan):
         plan_params = set(inspect.signature(plan).parameters) - {
@@ -198,7 +200,10 @@ def test_every_semantic_plan_kwarg_is_part_of_the_key():
     assert {"page_size", "kv_input_form"} <= key_params
     # resolve() accepts exactly the key fields plus its own routing arguments;
     # the device binding's minor/index are derived from ``device``, not passed
-    resolve_params = set(inspect.signature(resolve_paged_attention).parameters)
+    resolve_params = {
+        renamed.get(p, p) for p in inspect.signature(resolve_paged_attention).parameters
+    }
+    assert "lse_mode" not in key_params and "custom_mask" not in resolve_params
     assert resolve_params - key_params <= {"device", "cc_major", "backend"}
     assert key_params - resolve_params <= {"cc_minor", "device_index"}
 
@@ -240,6 +245,17 @@ def test_resolution_is_frozen_and_config_matches_key(no_probes):
 
 def test_resolution_config_carries_device_identity(no_probes):
     assert _resolve(9).config != _resolve(10).config
+
+
+def test_resolution_pins_whether_an_lse_is_requested_not_its_base(no_probes):
+    """resolve() takes plan()'s ``lse_mode``; every backend delivers either
+    base, so the key holds only whether an LSE is requested and one
+    Resolution serves plans of both bases."""
+    base2, basee, none = (
+        _resolve(10, lse_mode=mode) for mode in ("base2", "basee", "none")
+    )
+    assert base2.config == basee.config != none.config
+    assert base2.backends == basee.backends
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +533,8 @@ def test_probes_run_only_for_capability_admitted_backends(monkeypatch):
         (dict(head_dim_qk=0), "head_dim_qk must be a positive host int"),
         (dict(kv_input_form="csr"), "kv_input_form"),
         (dict(window_left=-2), "window_left"),
+        (dict(lse_mode="base10"), "lse_mode must be one of"),
+        (dict(lse_mode=True), "lse_mode must be one of"),
         (dict(page_size=0), "page_size"),
         (dict(page_size=True), "page_size must be a positive host int"),
         (dict(page_size=4), f"< {MIN_DENSE_PAGE_SIZE}"),
@@ -1337,7 +1355,7 @@ def test_lazy_value_types_are_reachable_from_prefill():
     "feature,reason",
     [
         ({"logits_soft_cap": 30.0}, "logits soft cap not supported"),
-        ({"custom_mask": True}, "custom attention mask not supported"),
+        ({"use_custom_mask": True}, "custom attention mask not supported"),
     ],
 )
 def test_feature_rejection_reasons_follow_the_architecture_gate(

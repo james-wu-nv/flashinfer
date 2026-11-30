@@ -100,10 +100,11 @@ Library-side, open (details in the notes; the missing axes are the "reason" colu
   (`PA/_controller.py:495-502`), and `plan()` raises while the current stream is capturing. On the paths the notes
   traced, both engines capture on a stream of their own and serve on another: this blocks vLLM's FULL-graph prefill
   and forces SGLang to issue a bucket's first plan on the stream its re-plans and replays use.
-- **Plan-time axes and spellings.** `causal`, `window_left`, `logits_soft_cap`, sinks and the head count are fixed by
-  `plan()`, one instance per distinct combination, where the engines pass them per layer or per request. The flags are
-  spelled `sinks=`, `need_lse=`, `custom_mask=<bool>` in `resolve_paged_attention` and `use_sinks=`, `lse_mode=`,
-  `custom_mask=<tensor>` in `plan()`: one dict cannot be splatted into both once it carries one of them.
+- **Plan-time axes.** `causal`, `window_left`, `logits_soft_cap`, sinks and the head count are fixed by `plan()`, one
+  instance per distinct combination, where the engines pass them per layer or per request. `resolve_paged_attention`
+  and `workspace_requirements` take the flags under `plan()`'s names (`lse_mode=`, `use_sinks=`), so one dict serves
+  the three calls; only the mask differs, declared as `use_custom_mask=<bool>` there and passed as
+  `custom_mask=<tensor>` to `plan()`.
 - **`auto` on a graph bucket** freezes the backend ranked on the capacity's bounds and the first planned batch, which
   in vLLM is the capture dummy: name the backend per bucket.
 

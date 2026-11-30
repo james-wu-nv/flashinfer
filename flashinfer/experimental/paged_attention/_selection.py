@@ -24,6 +24,7 @@ from ._contracts import (
     _expect,
     _expect_head_dims,
     _expect_heads,
+    _expect_lse_mode,
     _expect_page_size,
     _expect_split_kv_control,
     _expect_window_left,
@@ -200,12 +201,12 @@ def resolve_paged_attention(
     page_size: int,
     kv_layout: str = "HND",
     causal: bool = True,
-    need_lse: bool = False,
+    lse_mode: str = "none",
     window_left: int = -1,
     kv_input_form: str = "block_tables",
     logits_soft_cap: Optional[float] = None,
-    custom_mask: bool = False,
-    sinks: bool = False,
+    use_custom_mask: bool = False,
+    use_sinks: bool = False,
     fixed_split_size: Optional[int] = None,
     disable_split_kv: bool = False,
     max_q_len: Optional[int] = None,
@@ -218,8 +219,11 @@ def resolve_paged_attention(
     neither ``device`` nor ``cc_major`` is given); with only ``cc_major`` it
     is pinned to that compute-capability major and to no device.
 
-    ``logits_soft_cap`` / ``custom_mask`` / ``sinks`` / ``fixed_split_size`` /
-    ``disable_split_kv`` declare the features the plans will use; a backend
+    The feature arguments carry plan()'s names: ``lse_mode`` (only whether
+    an LSE is requested is pinned and capability-checked; the base excludes
+    no backend), ``logits_soft_cap``, ``use_custom_mask`` (the plans will
+    pass a ``custom_mask`` tensor), ``use_sinks``, ``fixed_split_size`` and
+    ``disable_split_kv``.  They declare what the plans will use; a backend
     that cannot apply one is excluded (with the reason) rather than dropping
     it silently.
 
@@ -249,10 +253,12 @@ def resolve_paged_attention(
             f"{kv_input_form!r}"
         )
     _expect_window_left(window_left)
+    _expect_lse_mode(lse_mode)
+    need_lse = lse_mode != "none"
     _expect_page_size(page_size, kv_input_form)
     _expect_max_q_len_hint(max_q_len)
     logits_soft_cap = _normalize_logits_soft_cap(logits_soft_cap)
-    custom_mask, sinks = bool(custom_mask), bool(sinks)
+    use_custom_mask, use_sinks = bool(use_custom_mask), bool(use_sinks)
     _expect_split_kv_control(fixed_split_size, disable_split_kv)
 
     order = heuristic_order(cc_major, max_q_len)
@@ -287,8 +293,8 @@ def resolve_paged_attention(
             window_left=window_left,
             kv_input_form=kv_input_form,
             logits_soft_cap=logits_soft_cap,
-            use_custom_mask=custom_mask,
-            use_sinks=sinks,
+            use_custom_mask=use_custom_mask,
+            use_sinks=use_sinks,
             split_kv_control=fixed_split_size is not None or disable_split_kv,
         )
         if (
@@ -325,8 +331,8 @@ def resolve_paged_attention(
             window_left,
             kv_input_form,
             logits_soft_cap,
-            custom_mask,
-            sinks,
+            use_custom_mask,
+            use_sinks,
             fixed_split_size,
             disable_split_kv,
             max_q_len,

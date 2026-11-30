@@ -132,9 +132,9 @@ resolve_paged_attention(
     *, device=None, cc_major=None,
     num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo=None,
     q_dtype, kv_dtype=None, page_size, kv_layout="HND",
-    causal=True, need_lse=False, window_left=-1,
+    causal=True, lse_mode="none", window_left=-1,
     kv_input_form="block_tables",
-    logits_soft_cap=None, custom_mask=False, sinks=False,
+    logits_soft_cap=None, use_custom_mask=False, use_sinks=False,
     fixed_split_size=None, disable_split_kv=False,
     max_q_len=None,
     backend="auto",
@@ -222,7 +222,7 @@ device = torch.device("cuda")
 res = resolve_paged_attention(
     device=device, num_qo_heads=32, num_kv_heads=8, head_dim_qk=128,
     q_dtype=torch.bfloat16, page_size=16, kv_layout="HND",
-    causal=True, need_lse=True,
+    causal=True, lse_mode="base2",
 )
 attn = PagedAttention(engine_workspace)
 
@@ -264,8 +264,9 @@ for step in scheduler:
 past the batch are not read; `out` and `lse` rows past it are unspecified and
 may be written by a backend's whole-buffer post-processing. The `Resolution`
 passed to
-`plan()` must have been resolved with `need_lse=True` when `lse_mode` is not
-`"none"`, because `need_lse` is part of the pinned config key.
+`plan()` must have been resolved with an `lse_mode` other than `"none"` when
+the plan's `lse_mode` is not `"none"`: whether an LSE is requested is part of
+the pinned config key, its base is not.
 
 ## Layering and ownership
 

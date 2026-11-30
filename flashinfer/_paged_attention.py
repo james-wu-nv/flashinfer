@@ -181,12 +181,12 @@ def resolve_paged_attention(
     page_size: int,
     kv_layout: str = "HND",
     causal: bool = True,
-    need_lse: bool = False,
+    lse_mode: str = "none",
     window_left: int = -1,
     kv_input_form: str = "block_tables",
     logits_soft_cap: Optional[float] = None,
-    custom_mask: bool = False,
-    sinks: bool = False,
+    use_custom_mask: bool = False,
+    use_sinks: bool = False,
     fixed_split_size: Optional[int] = None,
     disable_split_kv: bool = False,
     max_q_len: Optional[int] = None,
@@ -206,10 +206,16 @@ def resolve_paged_attention(
       full compute capability and index; the default is the current CUDA
       device).  With only ``cc_major`` it is pinned to that major and to no
       device, so it can be prepared off-device.
+    - ``lse_mode``: the LSE the plans will request, with :meth:`plan`'s
+      values (``"none"`` / ``"base2"`` / ``"basee"``).  Only whether an LSE
+      is requested is pinned: every backend delivers either base, so one
+      Resolution serves plans of both bases.
     - ``logits_soft_cap`` (``cap * tanh(score / cap)``; ``None``/``0`` = off),
-      ``custom_mask`` and ``sinks``: the features the plans will request.  A
-      backend that cannot apply a requested feature is excluded with the
-      reason — ``auto`` never drops a feature silently.
+      ``use_custom_mask`` and ``use_sinks``: the features the plans will
+      request (``use_custom_mask=True`` declares that they pass a
+      ``custom_mask`` tensor).  A backend that cannot apply a requested
+      feature is excluded with the reason — ``auto`` never drops a feature
+      silently.
     - ``fixed_split_size`` / ``disable_split_kv``: the split-KV controls the
       plans will pass (see :meth:`PagedAttention.plan`), with the values
       they will pass.  Either one excludes every backend whose planner does
@@ -256,12 +262,12 @@ def resolve_paged_attention(
         page_size=page_size,
         kv_layout=kv_layout,
         causal=causal,
-        need_lse=need_lse,
+        lse_mode=lse_mode,
         window_left=window_left,
         kv_input_form=kv_input_form,
         logits_soft_cap=logits_soft_cap,
-        custom_mask=custom_mask,
-        sinks=sinks,
+        use_custom_mask=use_custom_mask,
+        use_sinks=use_sinks,
         fixed_split_size=fixed_split_size,
         disable_split_kv=disable_split_kv,
         max_q_len=max_q_len,
@@ -277,7 +283,7 @@ class PagedAttention:
 
         res = resolve_paged_attention(cc_major=9, num_qo_heads=8, num_kv_heads=2,
                                       head_dim_qk=128, q_dtype=torch.bfloat16,
-                                      page_size=16, need_lse=True)
+                                      page_size=16, lse_mode="base2")
         # ... engine allocates its KV pool in res.kv_layout, sets dtypes ...
         workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
         attn = PagedAttention(workspace)   # caller-owned scratch, as the legacy wrappers
@@ -292,7 +298,7 @@ class PagedAttention:
                 out, lse = attn.run(q, (k_cache, v_cache), sm_scale=layer.scale)
 
     One CUDA-graph bucket (the module docstring describes the lifecycle; the
-    ``Resolution`` was resolved with ``need_lse=True``, so the plan must keep
+    ``Resolution`` was resolved with an LSE mode, so the plan must keep
     ``lse_mode != "none"``, which is part of the pinned config)::
 
         cap = GraphCapacity(batch_size=256, total_q_tokens=1024, max_q_len=4,
@@ -387,10 +393,10 @@ class PagedAttention:
         kv_dtype: Optional[torch.dtype] = None,
         kv_layout: str = "HND",
         causal: bool = True,
-        need_lse: bool = True,
+        lse_mode: Optional[str] = None,
         window_left: int = -1,
         logits_soft_cap: Optional[float] = None,
-        custom_mask: bool = False,
+        use_custom_mask: bool = False,
         use_sinks: bool = False,
         fixed_split_size: Optional[int] = None,
         disable_split_kv: bool = False,
@@ -410,9 +416,11 @@ class PagedAttention:
           largest batch an eager instance will plan.
         - ``device``: the target device; its SM count bounds the split-KV
           work items (default: the current CUDA device).
-        - model configuration and feature flags as for :meth:`plan`
-          (``need_lse`` defaults to ``True`` so the bound covers plans with
-          and without an LSE output).
+        - model configuration and feature flags as for :meth:`plan`, with
+          ``use_custom_mask`` declaring a ``custom_mask`` tensor.
+          ``lse_mode`` defaults to ``None``: the bound then covers plans
+          with and without an LSE output; pass the plans' mode for the bound
+          of that mode alone.
         - ``fixed_split_size`` / ``disable_split_kv``: the split-KV controls
           the plans will pass.  They change what fa2 allocates (below), so a
           buffer sized without them does not cover a ``fixed_split_size``
@@ -474,10 +482,10 @@ class PagedAttention:
             kv_dtype=kv_dtype,
             kv_layout=kv_layout,
             causal=causal,
-            need_lse=need_lse,
+            lse_mode=lse_mode,
             window_left=window_left,
             logits_soft_cap=logits_soft_cap,
-            custom_mask=custom_mask,
+            use_custom_mask=use_custom_mask,
             use_sinks=use_sinks,
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,

@@ -169,12 +169,12 @@ def _runnable(p, backend, *, causal=True, window_left=-1, lse_mode="base2", **fe
             page_size=p["page_size"],
             kv_layout=p["kv_layout"],
             causal=causal,
-            need_lse=lse_mode != "none",
+            lse_mode=lse_mode,
             window_left=window_left,
             kv_input_form=p["input_form"],
             logits_soft_cap=features.get("logits_soft_cap"),
-            custom_mask=features.get("custom_mask") is not None,
-            sinks=features.get("use_sinks", False),
+            use_custom_mask=features.get("custom_mask") is not None,
+            use_sinks=features.get("use_sinks", False),
             backend=backend,
         )
     except ValueError as e:

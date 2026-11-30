@@ -76,7 +76,7 @@ def test_kv_scale_forwarding_effect(dtype, backend):
             page_size=PAGE_SIZE,
             kv_layout="NHD",
             causal=False,
-            need_lse=True,
+            lse_mode="base2",
             backend=backend,
         )
     except ValueError as e:
@@ -167,7 +167,7 @@ def test_kv_scale_forwarding_math_property(dtype: torch.dtype, backend):
             page_size=PAGE_SIZE,
             kv_layout="NHD",
             causal=False,
-            need_lse=True,
+            lse_mode="base2",
             backend=backend,
         )
     except ValueError as e:

@@ -53,7 +53,7 @@ config = dict(
 
 # Engine init: which backends can run this configuration, and why the others cannot.
 resolution = resolve_paged_attention(
-    device=device, page_size=16, need_lse=True, **config
+    device=device, page_size=16, lse_mode="base2", **config
 )
 print(resolution.explain())
 

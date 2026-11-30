@@ -37,7 +37,7 @@ _CFG = dict(
     q_dtype=torch.bfloat16,
     page_size=16,
     causal=True,
-    need_lse=True,
+    lse_mode="base2",
 )
 
 _SHAPE = dict(

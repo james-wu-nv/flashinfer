@@ -124,7 +124,7 @@ def test_batch_prefill_with_paged_kv_cache_fp8_calibration_scale(
             page_size=page_size,
             kv_layout=kv_layout,
             causal=False,
-            need_lse=False,
+            lse_mode="none",
             kv_input_form="page_indices",
             backend=backend,
         )
@@ -233,7 +233,7 @@ def test_paged_fp8_h512_long_q_keeps_cta32(backend):
             page_size=16,
             kv_layout="NHD",
             causal=False,
-            need_lse=False,
+            lse_mode="none",
             kv_input_form="page_indices",
             backend=backend,
         )

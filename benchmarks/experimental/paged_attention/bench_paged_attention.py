@@ -633,7 +633,7 @@ def _bench_unified(args, case, backend, ctx):
             page_size=args.page_size,
             causal=args.causal,
             window_left=args.window_left,
-            need_lse=args.lse_mode != "none",
+            lse_mode=args.lse_mode,
             kv_input_form=ctx["kv_input_form_api"],
             max_q_len=args.pa_max_q_len_hint,
             backend=backend,

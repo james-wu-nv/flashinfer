@@ -58,7 +58,7 @@ def _skip_unless_runnable(p, backend):
             q_dtype=p["dtype"],
             page_size=p["page_size"],
             causal=True,
-            need_lse=True,
+            lse_mode="base2",
             backend=backend,
         )
     except ValueError as e:

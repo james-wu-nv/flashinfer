@@ -235,7 +235,7 @@ def run_unified(
     return attn, out, lse
 
 
-def _resolve_or_skip(p, backend, *, causal=True, need_lse=True, window_left=-1):
+def _resolve_or_skip(p, backend, *, causal=True, lse_mode="base2", window_left=-1):
     try:
         return resolve_paged_attention(
             device=torch.device(p["device"]),
@@ -248,7 +248,7 @@ def _resolve_or_skip(p, backend, *, causal=True, need_lse=True, window_left=-1):
             page_size=p["page_size"],
             kv_layout=p.get("kv_layout", "HND"),
             causal=causal,
-            need_lse=need_lse,
+            lse_mode=lse_mode,
             window_left=window_left,
             kv_input_form=(
                 "page_indices"
@@ -379,7 +379,7 @@ def test_resolve_is_static_and_explains():
         q_dtype=torch.bfloat16,
         page_size=16,
         causal=True,
-        need_lse=True,
+        lse_mode="base2",
     )
     assert res.chosen == res.backends[0]
     assert "trtllm-gen" in res.excluded  # sm_90 excluded, with a reason

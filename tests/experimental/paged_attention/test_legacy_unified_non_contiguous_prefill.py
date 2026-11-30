@@ -89,7 +89,7 @@ def test_batch_paged_prefill_packed_input(
             page_size=page_size,
             kv_layout="NHD",
             causal=causal,
-            need_lse=False,
+            lse_mode="none",
             kv_input_form="page_indices",
             backend=backend,
         )

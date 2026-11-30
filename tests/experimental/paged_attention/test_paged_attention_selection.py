@@ -42,7 +42,7 @@ _CFG = dict(
     q_dtype=torch.bfloat16,
     page_size=16,
     causal=True,
-    need_lse=True,
+    lse_mode="base2",
 )
 
 _SHAPE = dict(
@@ -360,13 +360,13 @@ def test_features_exclude_backends_with_reasons():
     assert "fa2" in res.backends
     assert res.config[-7:-4] == (30.0, False, False)
 
-    res = resolve_paged_attention(cc_major=9, custom_mask=True, **_CFG)
+    res = resolve_paged_attention(cc_major=9, use_custom_mask=True, **_CFG)
     assert res.excluded["fa3"] == "custom attention mask not supported"
     assert res.excluded["cudnn"] == "custom attention mask not supported"
     assert res.backends == ("fa2",)
     assert res.config[-7:-4] == (None, True, False)
 
-    res = resolve_paged_attention(cc_major=10, sinks=True, **_CFG)
+    res = resolve_paged_attention(cc_major=10, use_sinks=True, **_CFG)
     assert res.excluded["cudnn"] == "attention sinks not supported"
     assert set(res.backends) == {"trtllm-gen", "fa2"}
     assert res.config[-7:-4] == (None, False, True)
@@ -474,7 +474,7 @@ def test_no_hint_keeps_the_default_order_and_plan_ranks_from_the_batch():
         q_dtype=p["dtype"],
         page_size=p["page_size"],
         causal=True,
-        need_lse=True,
+        lse_mode="base2",
         max_q_len=1,
     )
     attn = PagedAttention(scratch_workspace(dev))
@@ -510,7 +510,7 @@ def test_plan_rejects_a_batch_above_the_hint():
             q_dtype=p["dtype"],
             page_size=p["page_size"],
             causal=True,
-            need_lse=True,
+            lse_mode="base2",
             max_q_len=hint,
         )
 

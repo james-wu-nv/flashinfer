@@ -123,7 +123,7 @@ def _skip_if_unsupported(device, monkeypatch):
             page_size=16,
             kv_layout="HND",
             causal=True,
-            need_lse=True,
+            lse_mode="base2",
             backend="cudnn",
         )
     except ValueError as e:

@@ -177,8 +177,8 @@ def resolve_config_key(
     window_left,
     kv_input_form,
     logits_soft_cap,
-    custom_mask,
-    sinks,
+    use_custom_mask,
+    use_sinks,
     fixed_split_size,
     disable_split_kv,
     max_q_len,
@@ -188,8 +188,10 @@ def resolve_config_key(
 ) -> Tuple:
     """The observational config a Resolution is pinned to (drift detection).
 
-    ``logits_soft_cap`` (normalized value or None), ``custom_mask`` and
-    ``sinks`` (booleans), ``fixed_split_size`` (pages or None) and
+    ``need_lse`` is ``lse_mode != "none"``: the key pins whether an LSE is
+    requested, not its base (every backend delivers either base).
+    ``logits_soft_cap`` (normalized value or None), ``use_custom_mask`` and
+    ``use_sinks`` (booleans), ``fixed_split_size`` (pages or None) and
     ``disable_split_kv`` are the feature axes: pinning covers them, so a
     plan() that requests a feature the Resolution was not resolved for is a
     drift error rather than a silent capability change.
@@ -222,8 +224,8 @@ def resolve_config_key(
         window_left,
         kv_input_form,
         logits_soft_cap,
-        bool(custom_mask),
-        bool(sinks),
+        bool(use_custom_mask),
+        bool(use_sinks),
         fixed_split_size,
         bool(disable_split_kv),
         max_q_len,

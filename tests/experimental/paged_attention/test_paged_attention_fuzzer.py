@@ -174,11 +174,11 @@ def _backend_runnable(p, backend, cfg, window_left=None):
             page_size=p["page_size"],
             kv_layout=p.get("kv_layout", "HND"),
             causal=cfg["causal"],
-            need_lse=True,
+            lse_mode="base2",
             window_left=cfg["window_left"] if window_left is None else window_left,
             logits_soft_cap=cfg.get("logits_soft_cap"),
-            custom_mask=bool(cfg.get("custom_mask")),
-            sinks=bool(cfg.get("sinks")),
+            use_custom_mask=bool(cfg.get("custom_mask")),
+            use_sinks=bool(cfg.get("sinks")),
             kv_input_form=(
                 "page_indices"
                 if p.get("input_form") == "page_indices"

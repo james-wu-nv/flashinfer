@@ -67,7 +67,7 @@ def _resolve_unified_prefill(self, model_runner):   # (eager, graph) Resolutions
         num_qo_heads=upd.num_qo_heads, num_kv_heads=upd.num_kv_heads, head_dim_qk=upd.head_dim,
         head_dim_vo=cfg.v_head_dim, q_dtype=upd.q_data_type, kv_dtype=upd.data_type, kv_layout="NHD",
         causal=True)                                             # no window, no soft cap: the defaults
-    resolve = partial(resolve_paged_attention, device=self.workspace_buffer.device, page_size=1, need_lse=False,
+    resolve = partial(resolve_paged_attention, device=self.workspace_buffer.device, page_size=1, lse_mode="none",
                       kv_input_form="page_indices", backend=self.prefill_backend, **self.prefill_plan_args)  # "fa2"
     try:                      # the ValueError message carries the reason per backend
         return (resolve(fixed_split_size=self.prefill_split_tile_size),   # None unless deterministic (:479-486)
@@ -214,7 +214,7 @@ unified_batch = (unified_ctx                 # per batch, in init_forward_metada
 | --- | --- |
 | output rows | `run()` returns the rows of the `q` it is given, so the result goes into a `q`-shaped buffer, as both legacy branches return (`T:2183-2185`, `T:2215-2222`). `RadixAttention` narrows a DP-padded extend batch to its real rows when the real count is known (`layers/radix_attention.py:191-203`, `layers/attention/graph_utils.py:163-179`); which configurations still pass a padded `q` was not traced, and P1 rejects such a `q` (`_controller.py:895-896`) |
 | layer groups | one group per combination of page table (full or SWA, `T:750-758`), `window_left` (`T:2149`), `causal` (`T:2155`) and `use_sinks` (a per-call kwarg today, `T:1995`: the groups have to be derived at init; not sketched). Each group needs its own Resolution and instance; metadata is one object per page table (full, SWA), shared by the groups that read it (derived forms are cached per need set, `_contracts.py:360-363`, `:540-571`) |
-| flag spellings | `resolve_paged_attention(sinks=, need_lse=, custom_mask=<bool>)`, `plan(use_sinks=, lse_mode=, custom_mask=<tensor>)`, `workspace_requirements(use_sinks=, need_lse=)` (`flashinfer/_paged_attention.py:171-194`, `:489-509`, `:378-399`). One dict splatted into resolve and plan (section 1) raises `TypeError` once it carries a sink or LSE flag; a `use_sinks=True` plan needs a Resolution resolved with `sinks=True` (`ValueError` otherwise); `run(sinks=...)` is required exactly when the plan declared `use_sinks=True` |
+| flag names | `resolve_paged_attention`, `plan` and `workspace_requirements` take `use_sinks=` and `lse_mode=` under the same names (`flashinfer/_paged_attention.py:171-194`, `:489-509`, `:378-399`), so the dict of section 1 may carry them; the mask is `use_custom_mask=<bool>` in resolve and `workspace_requirements` and `custom_mask=<tensor>` in `plan`. A `use_sinks=True` plan needs a Resolution resolved with `use_sinks=True` (`ValueError` otherwise); `run(sinks=...)` is required exactly when the plan declared `use_sinks=True` |
 | mirrors | this backend opted out of `seq_lens_cpu` (`T:218`), so the KV mirror comes from the two host lists. What `unified_batch` excludes is under What stays |
 | prefill graph modes | `T:` has no TC-piecewise test today; the sketch adds the one section 2 uses. Whether this backend's EXTEND attention call can run inside a captured piece under the breakable prefill graph was not traced, and `plan()` raises under capture |
 
@@ -297,8 +297,7 @@ for the context kernel on those rows at a cost that is not measured.
 This sketch has not been run against the live engine: no SGLang code was executed, and the tests below were not re-run
 for this note. No test covers the int64-to-int32 casts, the 3-D pool views, the verify-shaped fill row of section 3
 (`q_len = draft`, host `kv_len` 1, device `1 + draft`) or the engine's streams, and none is shaped after the `T:`
-pipeline. The library behaviour quoted in sections 3 and 4 (fill-row mirror, stream order, `flat_capacity`, the two
-spellings, `out` rows) and the legacy soft cap / window behaviour of the Costs table were reproduced by scripts on
+pipeline. The library behaviour quoted in sections 3 and 4 (fill-row mirror, stream order, `flat_capacity`, `out` rows) and the legacy soft cap / window behaviour of the Costs table were reproduced by scripts on
 synthetic tensors (SM100, a cuDNN 9.25 container, not the validated 9.27 environment; the scripts are not in the
 suite). Machine-checked by the library suite (`tests/experimental/paged_attention/`):
 

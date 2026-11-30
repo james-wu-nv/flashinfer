@@ -281,9 +281,9 @@ def _test_trtllm_batch_prefill(
             page_size=page_size,
             kv_layout=kv_layout,
             causal=causal,
-            need_lse=expects_lse,
+            lse_mode="base2" if expects_lse else "none",
             window_left=window_left,
-            sinks=enable_sink,
+            use_sinks=enable_sink,
             backend="trtllm-gen",
         )
     except ValueError as e:

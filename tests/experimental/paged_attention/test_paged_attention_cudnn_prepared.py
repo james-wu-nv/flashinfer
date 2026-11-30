@@ -155,7 +155,7 @@ def _require_prepared():
 
 def _plan_cudnn(p, *, causal=True, lse_mode="base2", attn=None, **attn_kwargs):
     """Resolve-or-skip, then plan ``p`` on cudnn; returns (attn, backend)."""
-    _resolve_or_skip(p, "cudnn", causal=causal, need_lse=lse_mode != "none")
+    _resolve_or_skip(p, "cudnn", causal=causal, lse_mode=lse_mode)
     attn = attn or PagedAttention(
         scratch_workspace(torch.device(DEVICE)), **attn_kwargs
     )
@@ -536,7 +536,7 @@ def test_prepared_and_functional_paths_share_one_cudnn_graph(
     path runs second builds no cuDNN graph (both orders)."""
     _require_prepared()
     p = _problem([6, 14, 3], [50, 14, 80], seed=104)
-    _resolve_or_skip(p, "cudnn", need_lse=lse_mode != "none")
+    _resolve_or_skip(p, "cudnn", lse_mode=lse_mode)
     _isolate_graph_cache(monkeypatch)
 
     def builds(functional):

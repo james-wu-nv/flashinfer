@@ -242,7 +242,7 @@ def plan_and_check(p, backend, **kw):
     window_left = kw.get("window_left", -1)
     lse_mode = kw.get("lse_mode", "base2")
     _resolve_or_skip(
-        p, backend, causal=causal, need_lse=lse_mode != "none", window_left=window_left
+        p, backend, causal=causal, lse_mode=lse_mode, window_left=window_left
     )
     attn = plan(
         PagedAttention(scratch_workspace(torch.device(p["device"]))),
@@ -320,7 +320,7 @@ def test_tc01_lse_modes_and_caller_buffers(backend, lse_mode, buffers, kv):
         kv_dtype=FP8 if kv == "fp8" else None,
         seed=101,
     )
-    _resolve_or_skip(p, backend, need_lse=lse_mode != "none")
+    _resolve_or_skip(p, backend, lse_mode=lse_mode)
     attn = plan(
         PagedAttention(scratch_workspace(torch.device(DEVICE))),
         p,
@@ -438,7 +438,7 @@ def test_tc02_invalid_scales_rejected_before_launch(backend):
         q_dtype=torch.bfloat16,
         kv_dtype=FP8,
         page_size=16,
-        need_lse=True,
+        lse_mode="base2",
         backend="auto",
     ).backends or backend not in ("fa2", "auto"):
         return
@@ -1169,7 +1169,7 @@ def _cc_major():
     return torch.cuda.get_device_capability(torch.device(DEVICE))[0]
 
 
-def resolve_required(p, backend, *, causal=True, need_lse=True, window_left=-1):
+def resolve_required(p, backend, *, causal=True, lse_mode="base2", window_left=-1):
     """Resolve a row the backend DECLARES.  A capability-table rejection of a
     declared row is a regression and FAILS; only environment probes skip."""
     from flashinfer.experimental.paged_attention import CAPABILITIES
@@ -1185,7 +1185,7 @@ def resolve_required(p, backend, *, causal=True, need_lse=True, window_left=-1):
         page_size=p["page_size"],
         kv_layout=p.get("kv_layout", "HND"),
         causal=causal,
-        need_lse=need_lse,
+        lse_mode=lse_mode,
         window_left=window_left,
         kv_input_form=form,
     )
@@ -1200,7 +1200,7 @@ def resolve_required(p, backend, *, causal=True, need_lse=True, window_left=-1):
             page_size=common["page_size"],
             kv_layout=common["kv_layout"],
             causal=causal,
-            need_lse=need_lse,
+            need_lse=lse_mode != "none",
             window_left=window_left,
             kv_input_form=form,
         )
@@ -1221,7 +1221,7 @@ def plan_and_check_required(p, backend, **kw):
     window_left = kw.get("window_left", -1)
     lse_mode = kw.get("lse_mode", "base2")
     resolve_required(
-        p, backend, causal=causal, need_lse=lse_mode != "none", window_left=window_left
+        p, backend, causal=causal, lse_mode=lse_mode, window_left=window_left
     )
     attn = plan(
         PagedAttention(scratch_workspace(torch.device(p["device"]))),
@@ -1812,7 +1812,7 @@ def test_tc07_graph_cross_feature_replay(backend, feature):
         kv_dtype=f.get("kv_dtype"),
         seed=700,
     )
-    _resolve_or_skip(p1, backend, need_lse=lse_mode != "none", window_left=window_left)
+    _resolve_or_skip(p1, backend, lse_mode=lse_mode, window_left=window_left)
     dev = torch.device(DEVICE)
     attn = PagedAttention(scratch_workspace(dev), use_cuda_graph=True)
     plan(attn, p1, backend, window_left=window_left, lse_mode=lse_mode)
@@ -2039,7 +2039,6 @@ def test_tc08_capability_required_rows(row):
         kv_dtype=row["kv_dtype"],
         seed=800 + page,
     )
-    need_lse = row["lse_mode"] != "none"
     try:
         res = resolve_paged_attention(
             device=torch.device(DEVICE),
@@ -2052,7 +2051,7 @@ def test_tc08_capability_required_rows(row):
             page_size=page,
             kv_layout=row["kv_layout"],
             causal=row["causal"],
-            need_lse=need_lse,
+            lse_mode=row["lse_mode"],
             window_left=row["window_left"],
             kv_input_form=p["input_form"],
             backend=row["backend"],

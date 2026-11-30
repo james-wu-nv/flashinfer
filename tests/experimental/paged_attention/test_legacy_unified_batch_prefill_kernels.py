@@ -311,7 +311,7 @@ def test_batch_prefill_with_paged_kv_cache(
             page_size=page_size,
             kv_layout=kv_layout,
             causal=causal,
-            need_lse=return_lse,
+            lse_mode="base2" if return_lse else "none",
             logits_soft_cap=logits_soft_cap or None,
             kv_input_form="page_indices",
             backend=backend,
@@ -413,7 +413,11 @@ def test_batch_prefill_with_paged_kv_cache(
         )
         workspace_buffer = torch.empty(
             PagedAttention.workspace_requirements(
-                capacity, device=DEVICE, **plan_kw, need_lse=return_lse, backend=backend
+                capacity,
+                device=DEVICE,
+                **plan_kw,
+                lse_mode="base2" if return_lse else "none",
+                backend=backend,
             ),
             dtype=torch.uint8,
             device="cuda:0",
@@ -652,7 +656,7 @@ def test_batch_prefill_with_paged_kv_cache_head_dim_512(
             page_size=16,
             kv_layout="NHD",
             causal=causal,
-            need_lse=True,
+            lse_mode="base2",
             kv_input_form="page_indices",
             backend=backend,
         )
@@ -804,7 +808,7 @@ def test_batch_prefill_with_tuple_paged_kv_cache(
             page_size=page_size,
             kv_layout=kv_layout,
             causal=causal,
-            need_lse=return_lse,
+            lse_mode="base2" if return_lse else "none",
             logits_soft_cap=logits_soft_cap or None,
             kv_input_form="page_indices",
             backend=backend,
@@ -900,7 +904,11 @@ def test_batch_prefill_with_tuple_paged_kv_cache(
         )
         workspace_buffer = torch.empty(
             PagedAttention.workspace_requirements(
-                capacity, device=DEVICE, **plan_kw, need_lse=return_lse, backend=backend
+                capacity,
+                device=DEVICE,
+                **plan_kw,
+                lse_mode="base2" if return_lse else "none",
+                backend=backend,
             ),
             dtype=torch.uint8,
             device="cuda:0",
@@ -1036,9 +1044,9 @@ def test_batch_prefill_with_paged_kv_cache_custom_mask(
             page_size=page_size,
             kv_layout=kv_layout,
             causal=False,
-            need_lse=return_lse,
+            lse_mode="base2" if return_lse else "none",
             logits_soft_cap=logits_soft_cap or None,
-            custom_mask=True,
+            use_custom_mask=True,
             kv_input_form="page_indices",
             backend=backend,
         )
@@ -1432,7 +1440,7 @@ def test_paged_prefill_split_kv_empty_chunk(dtype):
             page_size=page_size,
             kv_layout="NHD",
             causal=True,
-            need_lse=True,
+            lse_mode="base2",
             kv_input_form="page_indices",
             backend="fa2",
         )

@@ -108,7 +108,7 @@ def test_vllm_shaped_prefill_mixed_batch():
         page_size=page_size,
         kv_layout="HND",
         causal=True,
-        need_lse=True,  # vLLM DCP consumes LSE
+        lse_mode="base2",  # vLLM DCP consumes LSE
     )
 
     attn = PagedAttention(scratch_workspace(torch.device(DEVICE)))
@@ -209,7 +209,7 @@ def test_sglang_shaped_prefill_token_csr():
         page_size=1,
         kv_layout="NHD",
         causal=True,
-        need_lse=True,  # merge_state consumes LSE in the extend cascade
+        lse_mode="base2",  # merge_state consumes LSE in the extend cascade
         kv_input_form="page_indices",
     )
     # sglang pins fa2 today; assert the pinned form is in the candidate set
@@ -297,7 +297,7 @@ def test_vllm_shaped_sliding_window_uniform():
         q_dtype=torch.bfloat16,
         page_size=page_size,
         causal=True,
-        need_lse=False,
+        lse_mode="none",
         window_left=window,
     )
     assert "cudnn" in res.excluded  # windowed: cudnn capability-excluded

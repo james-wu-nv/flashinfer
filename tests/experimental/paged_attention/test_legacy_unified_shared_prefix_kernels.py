@@ -97,7 +97,7 @@ def test_batch_attention_with_shared_prefix_paged_kv_cache(
             page_size=page_size,
             kv_layout=kv_layout,
             causal=causal,
-            need_lse=True,
+            lse_mode="base2",
             kv_input_form="page_indices",
             backend=backend,
         )

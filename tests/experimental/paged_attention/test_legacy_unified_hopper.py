@@ -112,7 +112,7 @@ def test_batch_paged_prefill(
             page_size=page_size,
             kv_layout="NHD",
             causal=causal,
-            need_lse=True,
+            lse_mode="base2",
             logits_soft_cap=logits_soft_cap or None,
             kv_input_form="page_indices",
             backend="fa3",

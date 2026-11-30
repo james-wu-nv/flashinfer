@@ -106,7 +106,7 @@ def test_batch_paged_prefill_sliding_window(
             page_size=page_size,
             kv_layout="NHD",
             causal=True,
-            need_lse=False,
+            lse_mode="none",
             window_left=window_left,
             kv_input_form="page_indices",
             backend=backend,

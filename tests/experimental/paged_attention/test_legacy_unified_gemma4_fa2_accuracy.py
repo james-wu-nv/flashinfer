@@ -63,7 +63,7 @@ def test_gemma4_fp8_kv_head_dim_512_chunked_prefill_matches_torch(backend):
             page_size=legacy.PAGE_SIZE,
             kv_layout="NHD",
             causal=True,
-            need_lse=True,
+            lse_mode="base2",
             kv_input_form="page_indices",
             backend=backend,
         )

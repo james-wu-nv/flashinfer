@@ -124,7 +124,7 @@ def _skip_unless_runnable(backend, **control):
             page_size=PAGE_SIZE,
             kv_layout="NHD",
             causal=False,
-            need_lse=True,
+            lse_mode="base2",
             kv_input_form="page_indices",
             backend=backend,
             **control,

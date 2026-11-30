@@ -904,7 +904,7 @@ def test_workspace_overflow_of_every_candidate_is_a_value_error(monkeypatch):
             head_dim_qk=128,
             q_dtype=torch.bfloat16,
             page_size=16,
-            need_lse=True,
+            lse_mode="base2",
         ),
         backends=("fa2", "trtllm-gen"),
     )
@@ -930,6 +930,28 @@ def test_workspace_overflow_of_a_named_backend_is_a_value_error(monkeypatch, bac
     assert type(info.value.__cause__) is _BackendPlanUnsupportedError
     assert str(info.value.__cause__) == rejection
     assert attn.backend is None
+
+
+@needs_cuda
+def test_workspace_requirements_lse_mode_default_covers_both():
+    """``lse_mode=None`` (the default) bounds plans with and without an LSE
+    output; a mode bounds plans of that mode, whichever base it names."""
+    p = _exact_problem(seed=11, **M14)
+    _resolve_or_skip(p, "trtllm-gen")
+    kw = dict(
+        device=torch.device(p["device"]),
+        backend="trtllm-gen",
+        **{k: v for k, v in _plan_kwargs(p).items() if k != "lse_mode"},
+    )
+    cap = _capacity(p)
+    bound = {
+        mode: PagedAttention.workspace_requirements(cap, lse_mode=mode, **kw)
+        for mode in (None, "none", "base2", "basee")
+    }
+    assert bound[None] == bound["base2"] == bound["basee"]
+    assert bound["none"] < bound["base2"]  # the softmax stats of an LSE plan
+    with pytest.raises(ValueError, match="lse_mode must be one of"):
+        PagedAttention.workspace_requirements(cap, lse_mode=True, **kw)
 
 
 @needs_cuda

@@ -252,9 +252,8 @@ def bench_cell(
             device=dev,
             page_size=prob.page,
             backend=backend,
-            need_lse=lse_mode != "none",
             kv_input_form="block_tables" if form == "dense" else "page_indices",
-            **{k: v for k, v in spec.items() if k != "lse_mode"},
+            **spec,
         )
     except ValueError as e:
         row["status"] = f"unsupported: {e}"
