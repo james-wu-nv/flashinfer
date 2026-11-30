@@ -103,6 +103,12 @@ CUDA-graph lifecycle — three stages (``experimental/paged_attention/_graph.py`
     ``k_scale`` / ``v_scale`` are launch scalars: a captured graph keeps the
     values it was captured with.
 
+An instance constructed without ``graph_capacity`` / ``use_cuda_graph=True``
+is eager only: its ``run()`` raises ``RuntimeError`` while the current stream
+is capturing.  Nothing it reads is reserved, so a graph captured around it
+would keep launching one plan's kernels on that plan's buffers and never
+follow a later ``plan()``.
+
 Paging metadata comes in exactly one of two forms (never both):
 - dense ``block_tables (b, max_pages)`` — vLLM-native; page_size >= 8
   (denser would blow the table up; token-CSR engines use the other form);
@@ -370,6 +376,9 @@ class PagedAttention:
           Use one instance per graph bucket; this is the recommended form.
         - ``use_cuda_graph``: graph mode with the capacity inferred from the
           FIRST plan (compatibility form of ``graph_capacity``).
+
+        With neither argument the instance is eager only: ``run()`` raises
+        ``RuntimeError`` under CUDA graph capture.
         """
         from .experimental.paged_attention import PagedAttentionController
 
@@ -741,6 +750,10 @@ class PagedAttention:
         unwritten (fa2/fa3 and cuDNN write a zero row and an LSE of -inf,
         trtllm-gen leaves them untouched; cake declines such batches at plan
         time); never read them.
+
+        Raises ``RuntimeError`` when the current stream is capturing a CUDA
+        graph and the instance was not constructed in CUDA-graph mode
+        (``graph_capacity`` / ``use_cuda_graph=True``).
         """
         return self._impl.run(
             q,

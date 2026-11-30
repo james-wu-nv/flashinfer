@@ -27,7 +27,7 @@ FlashInfer 0.7.4, so every sketch keeps the legacy path beside the new branch. C
 | `...coverage.py::test_tc05_strided_inputs` | strided views: a fused-QKV head slice, a storage offset and a head-stride gap of `q` must be right on every backend; a non-unit inner stride, a narrow page-table view and K / V pools with different strides must be rejected or right; a K cache on the CPU must be rejected |
 | `...coverage.py::test_tc07_graph_cross_feature_replay` | plan, capture, re-plan a sibling batch, replay, for page-1 flat ids, NHD, window 16, fp16, fp8 KV and the three LSE modes; the re-plans run under the sync guard |
 | `...coverage.py::test_tc09_zero_q_row`, `::test_tc09_wide_dense_table_is_legal`; `test_paged_attention_prototype.py::test_zero_length_kv_rows_are_padding` | `q_len == 0` rows; a block table wider than the batch needs; `kv_len == 0` padding rows (vLLM style) and fill-value-1 rows (SGLang style: ordinary live rows) |
-| `test_paged_attention_cuda_graph.py`: `test_replan_toggles_padding_rows`, `test_decode_bucket_replan_with_zero_q_tail_rows`, `test_plan_during_capture_raises`, `test_replan_on_another_stream_is_rejected`, `test_failed_replan_restores_previous_plan`, `test_graph_replan_rejects_semantic_drift`, `test_replan_capacity_bounds` | the graph rules the sketches rely on: rows turning into padding across re-plans of one captured graph; the rejections (a plan under capture, on another stream, with a changed semantic argument, above the capacity); a failed re-plan leaves the previous plan replaying |
+| `test_paged_attention_cuda_graph.py`: `test_replan_toggles_padding_rows`, `test_decode_bucket_replan_with_zero_q_tail_rows`, `test_plan_during_capture_raises`, `test_eager_run_during_capture_raises`, `test_replan_on_another_stream_is_rejected`, `test_failed_replan_restores_previous_plan`, `test_graph_replan_rejects_semantic_drift`, `test_replan_capacity_bounds` | the graph rules the sketches rely on: rows turning into padding across re-plans of one captured graph; the rejections (a plan under capture, a `run()` of an eager instance under capture, a plan on another stream, with a changed semantic argument, above the capacity); a failed re-plan leaves the previous plan replaying |
 
 Not covered by any test: vLLM's fused K / V pool, SGLang's int64 lengths, 3-D pools and verify-shaped fill rows, the
 `TRTLLMHAAttnBackend` pipeline, and either engine's capture and serving streams. The one-off scripts the notes quote
@@ -97,9 +97,10 @@ Library-side, closed (each item re-checked against the code at `980715cb7`):
 Library-side, open (details in the notes; the missing axes are the "reason" column above):
 
 - **Stream rule.** A graph instance's re-plans must run on the stream of its first graph-mode plan
-  (`PA/_controller.py:495-502`), and `plan()` raises while the current stream is capturing. On the paths the notes
-  traced, both engines capture on a stream of their own and serve on another: this blocks vLLM's FULL-graph prefill
-  and forces SGLang to issue a bucket's first plan on the stream its re-plans and replays use.
+  (`PA/_controller.py:495-502`), and `plan()` raises while the current stream is capturing, as does `run()` of an
+  instance that is not in graph mode. On the paths the notes traced, both engines capture on a stream of their own and
+  serve on another: this blocks vLLM's FULL-graph prefill and forces SGLang to issue a bucket's first plan on the
+  stream its re-plans and replays use.
 - **Plan-time axes.** `causal`, `window_left`, `logits_soft_cap`, sinks and the head count are fixed by `plan()`, one
   instance per distinct combination, where the engines pass them per layer or per request. `resolve_paged_attention`
   and `workspace_requirements` take the flags under `plan()`'s names (`lse_mode=`, `use_sinks=`), so one dict serves
@@ -111,8 +112,8 @@ Library-side, open (details in the notes; the missing axes are the "reason" colu
 Engine-side, to carry in the real PRs (no shared block can be deleted: each migrated call site keeps its legacy branch):
 
 - **vLLM.** A runner-set flag and bucket key telling `build()` that a FULL graph captures or replays the batch; without
-  it such a batch reaches the eager instance and nothing raises (the replays do not follow later plans). Exact host
-  lengths on every `build()` with a prefill row, which the all-trtllm path skips today (one `seq_lens.cpu()` unless
+  it such a batch reaches the eager instance, whose `run()` raises `RuntimeError` when the FULL graph is captured. Exact
+  host lengths on every `build()` with a prefill row, which the all-trtllm path skips today (one `seq_lens.cpu()` unless
   there are no speculative tokens and an upper bound is passed); the mirrors are trusted, not compared. One
   `(window_left, soft cap, sinks)` per KV-cache group; `sm_scale` and the K / V scales stay per layer in `run()`.
   `needs_native_paged_prefill` must exclude the unified branch. Batch-invariant mode is not reachable today (vLLM

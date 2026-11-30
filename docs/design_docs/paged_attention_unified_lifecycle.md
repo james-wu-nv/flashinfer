@@ -432,6 +432,13 @@ the wrapper after its plan has returned and is published together with it,
 so `run()` never launches one plan's arguments against another plan's
 schedule.
 
+An eager instance cannot be captured. `run()` raises `RuntimeError` when the
+current stream is capturing and the instance was not constructed in graph
+mode: the backends hold this plan's own buffers, nothing is reserved, and a
+graph captured around the call would keep launching this plan's kernels and
+never see a later `plan()`. Capture needs a graph-mode instance (next
+section).
+
 ### Graph mode: three stages
 
 Graph mode is entered with `graph_capacity=GraphCapacity(...)` (recommended)

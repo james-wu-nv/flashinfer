@@ -426,7 +426,24 @@ def test_skipped_profiling_is_an_error(tuner):
 @needs_cuda
 def test_profiling_is_refused_under_capture(tuner, monkeypatch):
     p, res, md, order = _setup(131)
-    attn = PagedAttention(scratch_workspace(torch.device(p["device"])))
+    # an eager instance refuses any run() under capture, before the
+    # selection is looked at: its choice stays open as well
+    eager = PagedAttention(scratch_workspace(torch.device(p["device"])))
+    with flashinfer.autotune(True):
+        eager.plan(md, backend=res, **_plan_kw(p))
+        with monkeypatch.context() as capturing:
+            capturing.setattr(
+                _auto_policy.torch.cuda, "is_current_stream_capturing", lambda: True
+            )
+            with pytest.raises(
+                RuntimeError, match="cannot run inside CUDA graph capture"
+            ):
+                _run(eager, p)
+        assert eager._impl._tuning is not None
+    # a graph-mode instance gets as far as the selection, which is refused
+    attn = PagedAttention(
+        scratch_workspace(torch.device(p["device"])), use_cuda_graph=True
+    )
     with flashinfer.autotune(True):
         attn.plan(md, backend=res, **_plan_kw(p))
         with monkeypatch.context() as capturing:

@@ -136,6 +136,11 @@ CUDA graphs follow a three-stage lifecycle:
 3. Calling `plan()` again with the same arguments then stages each step's
    batch into the reserved storage so the captured `run()` replays it.
 
+An instance built without `graph_capacity` / `use_cuda_graph=True` cannot be
+captured: its `run()` raises `RuntimeError` while the current stream is
+capturing, because nothing it reads is reserved and a later `plan()` would
+not reach the graph.
+
 A batch must fit the capacity: batch size, paging form and page size exactly,
 total query tokens and host maxes at most the capacity's, which is what the
 kernels are planned with. Run once eagerly after the plan and before

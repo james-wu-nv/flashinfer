@@ -29,6 +29,9 @@ Contract under test (``PagedAttention(workspace, use_cuda_graph=True)``):
    ``page_size < 8``, where it would be ``(batch, max_context)``).
 9. A graph-mode re-plan is ``plan()`` again with the same semantic kwargs;
    it is rejected during capture.
+10. An instance built without ``graph_capacity`` / ``use_cuda_graph=True``
+    cannot be captured: its ``run()`` raises ``RuntimeError`` under capture
+    and the published plan stays runnable.
 """
 
 import dataclasses
@@ -1088,6 +1091,40 @@ def test_plan_during_capture_raises():
             _plan(attn, p, "fa2")
     # the capture itself is intact and computes the planned batch
     g.replay()
+    torch.cuda.synchronize()
+    ref_out, ref_lse = _reference(p)
+    torch.testing.assert_close(out.float(), ref_out, **OUT_TOL)
+    torch.testing.assert_close(lse, ref_lse, **LSE_TOL)
+
+
+def test_eager_run_during_capture_raises():
+    """An instance built without ``graph_capacity`` / ``use_cuda_graph=True``
+    reserves nothing: a graph captured around its run() would keep launching
+    that plan's kernels on that plan's buffers and never follow a later
+    plan().  run() refuses the capture and the instance stays usable."""
+    p = make_problem(seed=67, **_SHAPE)
+    _resolve_or_skip(p, "fa2")
+    dev = torch.device(p["device"])
+    attn = PagedAttention(scratch_workspace(dev))
+    q, k, v = p["q"], p["k_cache"], p["v_cache"]
+    out = torch.empty(
+        q.shape[0], p["num_qo_heads"], p["head_dim_vo"], dtype=q.dtype, device=dev
+    )
+    lse = torch.empty(q.shape[0], p["num_qo_heads"], dtype=torch.float32, device=dev)
+    _plan(attn, p, "fa2")
+    attn.run(q, (k, v), out=out, lse=lse)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out.zero_()  # the capture itself is not empty
+        with pytest.raises(RuntimeError, match="cannot run inside CUDA graph capture"):
+            attn.run(q, (k, v), out=out, lse=lse)
+    # no kernel of the instance went into the graph: replay only zeroes ``out``
+    g.replay()
+    torch.cuda.synchronize()
+    assert not out.any()
+    # and the published plan still runs eagerly
+    attn.run(q, (k, v), out=out, lse=lse)
     torch.cuda.synchronize()
     ref_out, ref_lse = _reference(p)
     torch.testing.assert_close(out.float(), ref_out, **OUT_TOL)

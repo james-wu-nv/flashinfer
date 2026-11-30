@@ -807,6 +807,23 @@ class PagedAttentionController:
         # message only when it fails; formatting shapes and strides up front
         # cost more host time than the checks themselves.
         _expect(self._planned, "run() called before plan() — call plan() first")
+        if (
+            not self._use_cuda_graph
+            and self.device.type == "cuda"
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            # An eager instance reserves nothing: the backends hold this
+            # plan's own buffers, so a graph captured around this call would
+            # keep launching this plan's kernels and never see a later plan()
+            # (the MLA wrapper refuses the same capture).
+            raise RuntimeError(
+                "PagedAttention constructed without graph_capacity / "
+                "use_cuda_graph=True cannot run inside CUDA graph capture: the "
+                "graph would keep launching this plan's kernels on this plan's "
+                "buffers and never follow a later plan() — construct the "
+                "instance in graph mode, which reserves the storage a captured "
+                "run() reads"
+            )
         m = self._meta
         assert m is not None and self._active is not None
         _expect(
