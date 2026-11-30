@@ -461,6 +461,7 @@ def _fa2_need_via_plan(p, *, graph, total_q_tokens=None, window_left=-1):
 
 
 def _requirements(p, *, graph, total_q_tokens=None, window_left=-1, backend="fa2"):
+    # lse_mode is left out: the default bounds plans with and without an LSE
     return PagedAttention.workspace_requirements(
         _capacity(p, total_q_tokens=total_q_tokens),
         device=torch.device(p["device"]),
@@ -940,24 +941,52 @@ def test_workspace_overflow_of_a_named_backend_is_a_value_error(monkeypatch, bac
 
 @needs_cuda
 def test_workspace_requirements_lse_mode_default_covers_both():
-    """``lse_mode=None`` (the default) bounds plans with and without an LSE
-    output; a mode bounds plans of that mode, whichever base it names."""
+    """Leaving ``lse_mode`` out (``None``) bounds plans with and without an
+    LSE output; a mode bounds plans of that mode, whichever base it names."""
     p = _exact_problem(seed=11, **M14)
-    _resolve_or_skip(p, "trtllm-gen")
+    cap = _capacity(p)
     kw = dict(
         device=torch.device(p["device"]),
-        backend="trtllm-gen",
         **{k: v for k, v in _plan_kwargs(p).items() if k != "lse_mode"},
     )
-    cap = _capacity(p)
+    # checked before anything is resolved, so on every architecture
+    with pytest.raises(ValueError, match="lse_mode must be one of"):
+        PagedAttention.workspace_requirements(cap, lse_mode=True, backend="fa2", **kw)
+    _resolve_or_skip(p, "trtllm-gen")
+    kw["backend"] = "trtllm-gen"
     bound = {
         mode: PagedAttention.workspace_requirements(cap, lse_mode=mode, **kw)
         for mode in (None, "none", "base2", "basee")
     }
+    assert PagedAttention.workspace_requirements(cap, **kw) == bound[None]
     assert bound[None] == bound["base2"] == bound["basee"]
     assert bound["none"] < bound["base2"]  # the softmax stats of an LSE plan
-    with pytest.raises(ValueError, match="lse_mode must be one of"):
-        PagedAttention.workspace_requirements(cap, lse_mode=True, **kw)
+
+
+@needs_cuda
+def test_workspace_requirements_takes_the_feature_flags():
+    """``use_custom_mask`` / ``use_sinks`` select the candidates as they do in
+    resolve(): with a custom mask fa2 is the one left, so "auto" asks fa2; a
+    named backend that cannot apply the feature is an error."""
+    p = _exact_problem(seed=12, **M14)
+    _resolve_or_skip(p, "fa2")
+    cap = _capacity(p)
+    kw = dict(device=torch.device(p["device"]), **_plan_kwargs(p))
+    fa2 = PagedAttention.workspace_requirements(cap, backend="fa2", **kw)
+    assert (
+        PagedAttention.workspace_requirements(
+            cap, backend="auto", use_custom_mask=True, **kw
+        )
+        == fa2
+    )
+    for flag, reason in (
+        ("use_custom_mask", "custom attention mask"),
+        ("use_sinks", "attention sinks"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            PagedAttention.workspace_requirements(
+                cap, backend="cudnn", **{flag: True}, **kw
+            )
 
 
 @needs_cuda

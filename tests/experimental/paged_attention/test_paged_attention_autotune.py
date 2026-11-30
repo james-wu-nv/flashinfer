@@ -90,7 +90,7 @@ def _workload(**changes):
         causal=True,
         window_left=-1,
         logits_soft_cap=None,
-        custom_mask=False,
+        use_custom_mask=False,
         use_sinks=False,
         use_cuda_graph=False,
     )

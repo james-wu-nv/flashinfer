@@ -298,7 +298,7 @@ class PagedAttention:
                                       head_dim_qk=128, q_data_type=torch.bfloat16,
                                       page_size=16, kv_layout="HND", causal=True,
                                       lse_mode="base2")
-        # ... engine allocates its KV pool in res.kv_layout, sets dtypes ...
+        # ... engine allocates its KV pool in that layout, sets dtypes ...
         workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
         attn = PagedAttention(workspace)   # caller-owned scratch, as the legacy wrappers
         for step in engine:
@@ -313,8 +313,9 @@ class PagedAttention:
                 out, lse = attn.run(q, (k_cache, v_cache), sm_scale=layer.scale)
 
     One CUDA-graph bucket (the module docstring describes the lifecycle; the
-    ``Resolution`` was resolved with an LSE mode, so the plan must keep
-    ``lse_mode != "none"``, which is part of the pinned config)::
+    ``Resolution`` above was resolved with ``lse_mode="base2"``, so the plan
+    must keep ``lse_mode != "none"``: whether an LSE is requested is part of
+    the pinned config, its base is not)::
 
         cap = GraphCapacity(batch_size=256, total_q_tokens=1024, max_q_len=4,
                             max_kv_len=8192 * 16, page_size=16, table_width=8192)
@@ -453,7 +454,10 @@ class PagedAttention:
         - ``backend``: ``"auto"`` / ``"autotune"`` take the maximum over every
           backend that resolves for the configuration (autotune plans them
           all on one shared workspace and runs one at a time); a name or a
-          ``Resolution`` asks about that candidate set.
+          ``Resolution`` asks about that candidate set.  With a
+          ``Resolution`` the configuration arguments are not compared with
+          it (``plan()`` does that): the bound reads the geometry, the KV
+          dtype, ``lse_mode``, ``window_left`` and the split-KV controls.
 
         Formulas (per backend; ``H`` query heads, ``H_kv`` KV heads, ``G =
         H / H_kv``, ``D`` = ``head_dim_vo``, ``SM`` = SM count, ``B`` =

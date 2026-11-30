@@ -87,7 +87,7 @@ def _facts(q_lens, kv_lens, *, hq=32, hk=8, host=True, graph=False, **over):
         causal=True,
         window_left=-1,
         logits_soft_cap=None,
-        custom_mask=False,
+        use_custom_mask=False,
         use_sinks=False,
         use_cuda_graph=graph,
         qo_indptr=_indptr(q_lens) if host else None,
@@ -381,7 +381,7 @@ _SM100_TABLE = [
     ("window-rows256 [m]", [128] * 8, [8192] * 8, dict(window_left=1023), "trtllm-gen"),
     ("non-causal", [128], [16384], dict(causal=False), "fa2"),
     ("soft-cap", [128], [16384], dict(logits_soft_cap=30.0), "fa2"),
-    ("custom-mask", [128], [16384], dict(custom_mask=True), "fa2"),
+    ("custom-mask", [128], [16384], dict(use_custom_mask=True), "fa2"),
     ("sinks", [128], [16384], dict(use_sinks=True), "fa2"),
     ("fp8-kv", [128], [16384], dict(kv_data_type=torch.float8_e4m3fn), "fa2"),
     (
@@ -863,7 +863,7 @@ _OUTSIDE_WITHOUT_THE_GATE = [
     dict(window_left=127),
     dict(causal=False),
     dict(logits_soft_cap=30.0),
-    dict(custom_mask=True),
+    dict(use_custom_mask=True),
     dict(use_sinks=True),
     dict(kv_data_type=torch.float8_e4m3fn),
     dict(q_data_type=torch.float16, kv_data_type=torch.float16),
@@ -1442,7 +1442,7 @@ _DEFAULT_FACTS = dict(
     causal=True,
     window_left=-1,
     logits_soft_cap=None,
-    custom_mask=False,
+    use_custom_mask=False,
     use_sinks=False,
 )
 
@@ -1482,7 +1482,7 @@ _PLAN_ARGUMENTS = {
     "soft-cap-zero": (dict(logits_soft_cap=0), dict(logits_soft_cap=None)),
     "custom-mask": (
         dict(custom_mask=torch.ones(300 * 4921 + 7 * 100, dtype=torch.bool)),
-        dict(custom_mask=True),
+        dict(use_custom_mask=True),
     ),
     "fp8-kv": (dict(kv_data_type=_FP8), dict(kv_data_type=_FP8)),
     "d192/128": (dict(head_dim_qk=192, head_dim_vo=128), dict(head_dim_qk=192)),
@@ -1849,6 +1849,25 @@ def test_malformed_mirrors_fail_the_plan(planners):
     with pytest.raises(ValueError, match="auto policy: KV lengths"):
         attn.plan(md, **_HOST_KW)
     assert planners.preflights == [] and attn.backend is None
+
+
+def test_one_resolution_serves_plans_of_both_lse_bases(planners):
+    """resolve() pins whether an LSE is requested, not its base: a Resolution
+    resolved with one base plans either, and a plan on the other side of
+    "none" is drift against it."""
+    cfg = dict(_HOST_KW, cc_major=10, page_size=16)
+    with_lse = _resolve(lse_mode="base2", **cfg)
+    without = _resolve(lse_mode="none", **cfg)
+    md = _host_metadata(*_FA2_BATCH)
+    for mode in ("base2", "basee"):
+        attn = planners.controller()
+        attn.plan(md, backend=with_lse, **dict(_HOST_KW, lse_mode=mode))
+        assert attn.backend == _FA2_ORDER[0]
+    for resolution, mode in ((with_lse, "none"), (without, "base2")):
+        with pytest.raises(ValueError, match="do not match the pinned Resolution"):
+            planners.controller().plan(
+                md, backend=resolution, **dict(_HOST_KW, lse_mode=mode)
+            )
 
 
 def test_the_hint_no_longer_orders_the_plan(planners):

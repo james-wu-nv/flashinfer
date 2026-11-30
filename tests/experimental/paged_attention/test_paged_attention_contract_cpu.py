@@ -181,33 +181,57 @@ def test_resolve_config_key_detects_single_field_drift(field):
 
 def test_every_semantic_plan_kwarg_is_part_of_the_key():
     """A plan() kwarg (soft-cap, sinks, ...) that is not in the key would let
-    a pinned Resolution silently accept a different configuration."""
-    # plan() and resolve() speak lse_mode, the key stores whether an LSE is
-    # requested; plan() takes the custom_mask tensor, which resolve() and the
-    # key declare as use_custom_mask
-    renamed = {"lse_mode": "need_lse", "custom_mask": "use_custom_mask"}
-    key_params = set(inspect.signature(resolve_config_key).parameters)
+    a pinned Resolution silently accept a different configuration; resolve()
+    and workspace_requirements() take the same configuration under plan()'s
+    names."""
+    from flashinfer import _paged_attention as entry
+    from flashinfer.experimental.paged_attention import _controller
+
+    def names(fn):
+        return set(inspect.signature(fn).parameters)
+
+    # spellings the three calls no longer take
+    retired = {"need_lse", "sinks", "q_dtype", "kv_dtype"}
+    key_params = names(resolve_config_key)
+    # plan() takes the custom_mask tensor, which the key declares as
+    # use_custom_mask; the key stores whether an LSE is requested (need_lse),
+    # not the lse_mode that asks for it
+    plan_to_key = {"lse_mode": "need_lse", "custom_mask": "use_custom_mask"}
     for plan in (PagedAttentionController.plan, PagedAttention.plan):
-        plan_params = set(inspect.signature(plan).parameters) - {
-            "self",
-            "metadata",
-            "backend",
-        }
-        missing = {renamed.get(p, p) for p in plan_params} - key_params
+        plan_params = names(plan) - {"self", "metadata", "backend"}
+        assert not plan_params & retired, plan.__qualname__
+        missing = {plan_to_key.get(p, p) for p in plan_params} - key_params
         assert not missing, (
             f"{plan.__qualname__} kwargs missing from resolve_config_key: "
             f"{sorted(missing)}"
         )
     # the two metadata-derived facts the key must carry
     assert {"page_size", "kv_input_form"} <= key_params
-    # resolve() accepts exactly the key fields plus its own routing arguments;
-    # the device binding's minor/index are derived from ``device``, not passed
-    resolve_params = {
-        renamed.get(p, p) for p in inspect.signature(resolve_paged_attention).parameters
-    }
-    assert "lse_mode" not in key_params and "custom_mask" not in resolve_params
-    assert resolve_params - key_params <= {"device", "cc_major", "backend"}
-    assert key_params - resolve_params <= {"cc_minor", "device_index"}
+    # resolve() accepts exactly the key fields, under plan()'s names (the mask
+    # as use_custom_mask), plus its own routing arguments; the device
+    # binding's minor/index are derived from ``device``, not passed
+    for resolve in (resolve_paged_attention, entry.resolve_paged_attention):
+        raw = names(resolve)
+        assert not raw & (retired | {"custom_mask"}), resolve.__module__
+        resolve_params = {"need_lse" if p == "lse_mode" else p for p in raw}
+        assert resolve_params - key_params <= {"device", "cc_major", "backend"}
+        assert key_params - resolve_params <= {"cc_minor", "device_index"}
+    # workspace_requirements() takes resolve()'s names; the page size and the
+    # paging form come from the capacity
+    resolve_names = names(entry.resolve_paged_attention)
+    for ws in (
+        PagedAttention.workspace_requirements,
+        _controller.workspace_requirements,
+    ):
+        raw = names(ws)
+        assert not raw & (retired | {"custom_mask"}), ws.__qualname__
+        assert raw - resolve_names == {"capacity", "use_cuda_graph"}
+        assert resolve_names - raw == {
+            "cc_major",
+            "page_size",
+            "kv_input_form",
+            "max_q_len",
+        }
 
 
 @pytest.mark.parametrize("name", ["kv_layout", "causal"])
@@ -216,10 +240,11 @@ def test_kv_layout_and_causal_have_no_default(no_probes, name):
     NHD and non-causal; the trtllm-gen one-shot: HND and causal), so the
     unified calls take none: leaving one out is a TypeError, not a silent
     choice of one of the two."""
+    from flashinfer import _paged_attention as entry
     from flashinfer.experimental.paged_attention import _controller
 
     for fn in (
-        resolve_paged_attention,
+        entry.resolve_paged_attention,
         _selection.resolve_paged_attention,
         PagedAttention.plan,
         PagedAttentionController.plan,
@@ -229,10 +254,9 @@ def test_kv_layout_and_causal_have_no_default(no_probes, name):
         param = inspect.signature(fn).parameters[name]
         assert param.default is inspect.Parameter.empty, fn.__qualname__
         assert param.kind is inspect.Parameter.KEYWORD_ONLY, fn.__qualname__
-    with pytest.raises(TypeError, match=name):
-        resolve_paged_attention(
-            cc_major=10, **{k: v for k, v in _BASE.items() if k != name}
-        )
+    for resolve in (entry.resolve_paged_attention, resolve_paged_attention):
+        with pytest.raises(TypeError, match=name):
+            resolve(cc_major=10, **{k: v for k, v in _BASE.items() if k != name})
 
 
 def test_resolution_is_frozen_and_config_matches_key(no_probes):
@@ -572,6 +596,8 @@ def test_probes_run_only_for_capability_admitted_backends(monkeypatch):
         (dict(window_left=-2), "window_left"),
         (dict(lse_mode="base10"), "lse_mode must be one of"),
         (dict(lse_mode=True), "lse_mode must be one of"),
+        # None is workspace_requirements()' "either way", not a mode here
+        (dict(lse_mode=None), "lse_mode must be one of"),
         (dict(page_size=0), "page_size"),
         (dict(page_size=True), "page_size must be a positive host int"),
         (dict(page_size=4), f"< {MIN_DENSE_PAGE_SIZE}"),

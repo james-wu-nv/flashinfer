@@ -569,7 +569,7 @@ class PagedAttentionController:
                 causal=causal,
                 window_left=window_left,
                 logits_soft_cap=logits_soft_cap,
-                custom_mask=custom_mask is not None,
+                use_custom_mask=custom_mask is not None,
                 use_sinks=use_sinks,
                 use_cuda_graph=gb is not None,
                 qo_indptr=metadata.qo_indptr_cpu,

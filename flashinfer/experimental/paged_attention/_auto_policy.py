@@ -71,7 +71,7 @@ class _PlanFacts:
     causal: bool
     window_left: int
     logits_soft_cap: Optional[float]
-    custom_mask: bool
+    use_custom_mask: bool
     use_sinks: bool
     use_cuda_graph: bool
     qo_indptr: Optional[torch.Tensor] = None
@@ -257,7 +257,7 @@ def _in_sm100_cudnn_region(facts: _PlanFacts) -> bool:
         facts.causal
         and facts.window_left == -1
         and facts.logits_soft_cap is None
-        and not facts.custom_mask
+        and not facts.use_custom_mask
         and not facts.use_sinks
     ):
         return False
