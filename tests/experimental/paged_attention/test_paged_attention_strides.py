@@ -60,6 +60,7 @@ def _skip_unless_runnable(p, backend):
             causal=True,
             lse_mode="base2",
             backend=backend,
+            kv_layout="HND",
         )
     except ValueError as e:
         pytest.skip(f"backend {backend} not runnable here: {e}")
@@ -446,6 +447,7 @@ def _plan(p, backend, **plan_kw):
         kv_layout=p.get("kv_layout", "HND"),
         lse_mode="base2",
         backend=backend,
+        causal=True,
     )
     kw.update(plan_kw)
     attn = PagedAttention(scratch_workspace(torch.device(p["device"])))
@@ -615,6 +617,8 @@ def test_auto_runs_a_fused_qkv_query_on_the_leading_candidate(
         lse_mode="base2",
         backend="auto",
         **heads,
+        kv_layout="HND",
+        causal=True,
     )
     dev = torch.device(p["device"])
     attn = PagedAttention(scratch_workspace(dev), use_cuda_graph=graph)
@@ -790,6 +794,8 @@ def test_capacity_width_block_table_graph_mode(backend):
         q_data_type=p["dtype"],
         lse_mode="base2",
         backend=backend,
+        kv_layout="HND",
+        causal=True,
     )
     attn.plan(make_metadata(p), **plan_kw)
     q, k, v = p["q"].clone(), p["k_cache"].clone(), p["v_cache"].clone()

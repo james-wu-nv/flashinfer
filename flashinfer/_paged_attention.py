@@ -179,8 +179,8 @@ def resolve_paged_attention(
     q_data_type: torch.dtype,
     kv_data_type: Optional[torch.dtype] = None,
     page_size: int,
-    kv_layout: str = "HND",
-    causal: bool = True,
+    kv_layout: str,
+    causal: bool,
     lse_mode: str = "none",
     window_left: int = -1,
     kv_input_form: str = "block_tables",
@@ -206,6 +206,13 @@ def resolve_paged_attention(
       full compute capability and index; the default is the current CUDA
       device).  With only ``cc_major`` it is pinned to that major and to no
       device, so it can be prepared off-device.
+    - ``kv_layout`` (``"HND"`` or ``"NHD"``) and ``causal``: required, here
+      and in :meth:`PagedAttention.plan` and
+      :meth:`PagedAttention.workspace_requirements`.  The existing entry
+      points disagree on both defaults (``BatchPrefillWithPagedKVCacheWrapper``:
+      ``"NHD"`` and ``causal=False``; ``trtllm_batch_context_with_kv_cache``:
+      ``"HND"`` and ``causal=True``), so a default here would silently flip
+      one of them for a caller porting from the other.
     - ``lse_mode``: the LSE the plans will request, with :meth:`plan`'s
       values (``"none"`` / ``"base2"`` / ``"basee"``).  Only whether an LSE
       is requested is pinned: every backend delivers either base, so one
@@ -283,7 +290,8 @@ class PagedAttention:
 
         res = resolve_paged_attention(cc_major=9, num_qo_heads=8, num_kv_heads=2,
                                       head_dim_qk=128, q_data_type=torch.bfloat16,
-                                      page_size=16, lse_mode="base2")
+                                      page_size=16, kv_layout="HND", causal=True,
+                                      lse_mode="base2")
         # ... engine allocates its KV pool in res.kv_layout, sets dtypes ...
         workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
         attn = PagedAttention(workspace)   # caller-owned scratch, as the legacy wrappers
@@ -292,7 +300,8 @@ class PagedAttention:
                                               page_size=16, max_q_len=..., max_kv_len=...,
                                               qo_indptr_cpu=..., kv_seq_lens_cpu=...)
             attn.plan(md, num_qo_heads=8, num_kv_heads=2, head_dim_qk=128,
-                      q_data_type=torch.bfloat16, causal=True, lse_mode="base2",
+                      q_data_type=torch.bfloat16, kv_layout="HND", causal=True,
+                      lse_mode="base2",
                       backend=res)          # pinned candidate set (or a string)
             for layer in model:
                 out, lse = attn.run(q, (k_cache, v_cache), sm_scale=layer.scale)
@@ -305,18 +314,21 @@ class PagedAttention:
                             max_kv_len=8192 * 16, page_size=16, table_width=8192)
         nbytes = PagedAttention.workspace_requirements(
             cap, device=device, num_qo_heads=8, num_kv_heads=2, head_dim_qk=128,
-            q_data_type=torch.bfloat16)          # scratch every plan in cap fits
+            q_data_type=torch.bfloat16, kv_layout="HND",
+            causal=True)                         # scratch every plan in cap fits
         attn = PagedAttention(torch.empty(nbytes, dtype=torch.uint8, device=device),
                               graph_capacity=cap)
         attn.plan(md0, num_qo_heads=8, num_kv_heads=2, head_dim_qk=128,
-                  q_data_type=torch.bfloat16, causal=True, lse_mode="base2",
+                  q_data_type=torch.bfloat16, kv_layout="HND", causal=True,
+                  lse_mode="base2",
                   backend=res)                           # freezes backend + semantics
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             attn.run(q_buf, (k_cache, v_cache), out=out_buf, lse=lse_buf)
         for step in engine:
             attn.plan(md_step, num_qo_heads=8, num_kv_heads=2, head_dim_qk=128,
-                      q_data_type=torch.bfloat16, causal=True, lse_mode="base2",
+                      q_data_type=torch.bfloat16, kv_layout="HND", causal=True,
+                      lse_mode="base2",
                       backend=res)   # only the batch changes; must fit ``cap``
             g.replay()
     """
@@ -391,8 +403,8 @@ class PagedAttention:
         head_dim_vo: Optional[int] = None,
         q_data_type: torch.dtype,
         kv_data_type: Optional[torch.dtype] = None,
-        kv_layout: str = "HND",
-        causal: bool = True,
+        kv_layout: str,
+        causal: bool,
         lse_mode: Optional[str] = None,
         window_left: int = -1,
         logits_soft_cap: Optional[float] = None,
@@ -504,8 +516,8 @@ class PagedAttention:
         head_dim_vo: Optional[int] = None,
         q_data_type: torch.dtype,
         kv_data_type: Optional[torch.dtype] = None,
-        kv_layout: str = "HND",
-        causal: bool = True,
+        kv_layout: str,
+        causal: bool,
         window_left: int = -1,
         lse_mode: str = "none",
         logits_soft_cap: Optional[float] = None,
@@ -528,8 +540,11 @@ class PagedAttention:
           counts and head dims must be positive Python ints, whatever
           ``backend`` is (a ``bool`` or a numpy integer raises
           ``ValueError``); so must the metadata's ``page_size``,
-          ``max_q_len`` and ``max_kv_len``.
-        - ``causal``: also enforces ``q_len_i <= kv_len_i`` per request, except
+          ``max_q_len`` and ``max_kv_len``.  ``kv_layout`` (``"HND"`` or
+          ``"NHD"``) has no default.
+        - ``causal``: required, like ``kv_layout`` (see
+          :func:`resolve_paged_attention`).  ``True`` also enforces
+          ``q_len_i <= kv_len_i`` per request, except
           for padding rows (``kv_len_i == 0``, see
           :class:`PagedAttentionMetadata`): those are legal and read no KV
           page; the row's output and LSE are unspecified by contract and MAY

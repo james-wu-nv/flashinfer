@@ -59,6 +59,8 @@ def _fa2_or_skip():
             page_size=16,
             disable_split_kv=True,
             backend="fa2",
+            kv_layout="HND",
+            causal=True,
         )
     except ValueError as e:
         pytest.skip(f"fa2 not runnable here: {e}")
@@ -370,6 +372,8 @@ def test_split_kv_control_excludes_the_other_backends(control):
         q_data_type=torch.bfloat16,
         page_size=16,
         lse_mode="base2",
+        kv_layout="HND",
+        causal=True,
     )
     plain = resolve_paged_attention(**resolve_kw)
     res = resolve_paged_attention(**resolve_kw, **control)
@@ -398,6 +402,8 @@ def test_split_kv_control_is_part_of_the_pinned_resolution():
         q_data_type=torch.bfloat16,
         page_size=16,
         lse_mode="base2",
+        kv_layout="HND",
+        causal=True,
     )
     plain = resolve_paged_attention(**resolve_kw)
     pinned = resolve_paged_attention(**resolve_kw, fixed_split_size=8)
@@ -547,6 +553,8 @@ def _requirements(p, *, window_left=-1, use_cuda_graph=False, **control):
         head_dim_qk=p["head_dim_qk"],
         head_dim_vo=p["head_dim_vo"],
         q_data_type=p["dtype"],
+        kv_layout=p.get("kv_layout", "HND"),
+        causal=True,
         window_left=window_left,
         use_cuda_graph=use_cuda_graph,
         backend="fa2",

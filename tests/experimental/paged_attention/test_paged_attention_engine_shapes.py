@@ -135,6 +135,7 @@ def test_vllm_shaped_prefill_mixed_batch():
             causal=True,
             lse_mode="base2",
             backend=res,
+            kv_layout="HND",
         )
     finally:
         torch.cuda.set_sync_debug_mode("default")
@@ -296,6 +297,7 @@ def test_vllm_shaped_sliding_window_uniform():
         head_dim_qk=d,
         q_data_type=torch.bfloat16,
         page_size=page_size,
+        kv_layout="HND",
         causal=True,
         lse_mode="none",
         window_left=window,
@@ -322,6 +324,7 @@ def test_vllm_shaped_sliding_window_uniform():
         causal=True,
         window_left=window,
         backend=res,
+        kv_layout="HND",
     )
     total_q = int(qo_indptr_cpu[-1])
     q = torch.randn(total_q, h_qo, d, dtype=torch.bfloat16, device=DEVICE)

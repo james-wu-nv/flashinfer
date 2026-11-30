@@ -1114,6 +1114,8 @@ def test_resolve_excludes_cake_from_auto_only(monkeypatch):
         head_dim_qk=128,
         q_data_type=torch.bfloat16,
         page_size=16,
+        kv_layout="HND",
+        causal=True,
     )
     auto = _resolve(**cfg)
     assert set(auto.backends) == {"trtllm-gen", "cudnn", "fa2"}
@@ -1137,6 +1139,8 @@ def _resolve_head_dim_256(monkeypatch, cc_major, q_dtype=torch.bfloat16):
         head_dim_qk=256,
         q_data_type=q_dtype,
         page_size=16,
+        kv_layout="HND",
+        causal=True,
     )
 
 
@@ -1255,7 +1259,12 @@ def _host_metadata(q_lens, kv_lens, *, width=None, max_q_len=None, page_size=16)
 
 
 _HOST_KW = dict(
-    num_qo_heads=16, num_kv_heads=4, head_dim_qk=128, q_data_type=torch.bfloat16
+    num_qo_heads=16,
+    num_kv_heads=4,
+    head_dim_qk=128,
+    q_data_type=torch.bfloat16,
+    kv_layout="HND",
+    causal=True,
 )
 # One batch per order at 16/4 heads, with the order it gets from the real
 # cuDNN region and the stand-in rule below.
@@ -1996,6 +2005,8 @@ def _force_first(monkeypatch, *lead):
         head_dim_qk=_HD,
         q_data_type=torch.bfloat16,
         page_size=_PAGE,
+        kv_layout="HND",
+        causal=True,
     ).backends
     for name in lead:
         if name not in runnable:
@@ -2015,6 +2026,7 @@ def _plan_auto(attn, p, **kwargs):
         causal=True,
         lse_mode="base2",
         backend="auto",
+        kv_layout="HND",
     )
 
 
@@ -2244,6 +2256,8 @@ def test_auto_plan_does_not_read_the_device_back(monkeypatch, first, shape):
         head_dim_qk=_HD,
         q_data_type=torch.bfloat16,
         lse_mode="base2",
+        kv_layout="HND",
+        causal=True,
     )
     for md in (md2, md1):
         # One busy window per plan.  The drain first: fa2 / fa3 wait for their

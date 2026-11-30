@@ -193,6 +193,7 @@ def _plan(p, backend, *, attn=None, graph_capacity=None, **plan_kw):
             scratch_workspace(torch.device(DEVICE)), graph_capacity=graph_capacity
         )
     plan_kw.setdefault("lse_mode", "base2")
+    plan_kw.setdefault("causal", True)
     attn.plan(
         make_metadata(p),
         num_qo_heads=p["num_qo_heads"],

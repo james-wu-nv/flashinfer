@@ -43,6 +43,7 @@ _CFG = dict(
     page_size=16,
     causal=True,
     lse_mode="base2",
+    kv_layout="HND",
 )
 
 _SHAPE = dict(
@@ -145,6 +146,7 @@ def test_plan_rejects_a_resolution_pinned_elsewhere():
         q_data_type=p["dtype"],
         causal=True,
         lse_mode="base2",
+        kv_layout="HND",
     )
 
     def rebind(binding):
@@ -202,6 +204,7 @@ def _plan_kw(p):
         q_data_type=p["dtype"],
         causal=True,
         lse_mode="base2",
+        kv_layout="HND",
     )
 
 
@@ -476,6 +479,7 @@ def test_no_hint_keeps_the_default_order_and_plan_ranks_from_the_batch():
         causal=True,
         lse_mode="base2",
         max_q_len=1,
+        kv_layout="HND",
     )
     attn = PagedAttention(scratch_workspace(dev))
     attn.plan(make_metadata(p), backend=res_hint, **_plan_kw(p))
@@ -512,6 +516,7 @@ def test_plan_rejects_a_batch_above_the_hint():
             causal=True,
             lse_mode="base2",
             max_q_len=hint,
+            kv_layout="HND",
         )
 
     md = make_metadata(p)

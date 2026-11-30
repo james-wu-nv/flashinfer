@@ -142,6 +142,7 @@ def _plan(attn, p, backend, metadata=None):
         causal=True,
         lse_mode="base2",
         backend=backend,
+        kv_layout="HND",
     )
 
 
@@ -154,6 +155,7 @@ def _plan_with(attn, p, **overrides):
         causal=True,
         lse_mode="base2",
         backend="fa2",
+        kv_layout="HND",
     )
     kwargs.update(overrides)
     attn.plan(make_metadata(p), **kwargs)
@@ -732,6 +734,7 @@ def test_csr_page_size_1_graph_instance_reserves_no_dense_table():
         q_data_type=torch.bfloat16,
         causal=True,
         lse_mode="base2",
+        kv_layout="HND",
     )
     try:
         resolve_paged_attention(
@@ -1009,6 +1012,7 @@ def test_explicit_capacity_headroom_replay(backend):
             causal=True,
             lse_mode="base2",
             backend=backend,
+            kv_layout="HND",
         )
     g.replay()  # the rejected plan left the p2 plan in place
     torch.cuda.synchronize()
@@ -1156,6 +1160,7 @@ def test_replan_toggles_padding_rows(backend, input_form):
             causal=True,
             lse_mode="base2",
             backend=backend,
+            kv_layout="HND",
         )
 
     def reference(p):
@@ -1409,6 +1414,7 @@ def test_flat_first_batch_with_padding_rows_infers_a_capacity():
         causal=True,
         lse_mode="base2",
         backend="fa2",
+        kv_layout="HND",
     )
     cap = attn._impl._graph.capacity
     assert (cap.batch_size, cap.flat_capacity) == (4, 3)
@@ -1711,6 +1717,7 @@ def test_graph_growth_covers_lse_fold_and_v_scale(kv, lse_mode):
         causal=True,
         lse_mode=lse_mode,
         backend="fa2",
+        kv_layout="HND",
     )
     attn.plan(_single_request_metadata(p, 2, dev), **plan_kw)
     out = torch.full(
@@ -1776,6 +1783,7 @@ def test_inferred_capacity_accepts_a_zero_query_first_batch():
         causal=True,
         lse_mode="base2",
         backend="fa2",
+        kv_layout="HND",
     )
     cap = attn._impl._graph.capacity
     assert (cap.batch_size, cap.total_q_tokens, cap.max_q_len) == (2, 1, 1)
@@ -1824,6 +1832,7 @@ def test_inferred_capacity_covers_a_declared_max_q_len():
         causal=True,
         lse_mode="base2",
         backend="fa2",
+        kv_layout="HND",
     )
     cap = attn._impl._graph.capacity
     assert (cap.total_q_tokens, cap.max_q_len) == (8, 8)

@@ -869,9 +869,10 @@ def test_attention_ts_context_paged_one_shot_exposes_fixed_table_contract() -> N
         run[name].kind is inspect.Parameter.KEYWORD_ONLY and run[name].default is None
         for name in run_keyword_only
     )
-    # the legacy one-shot defaults (HND, window -1) live on plan()
+    # the legacy one-shot's window default (-1) lives on plan(); its layout
+    # default (HND) has no counterpart: plan() takes kv_layout without one
     plan = inspect.signature(PagedAttention.plan).parameters
-    assert plan["kv_layout"].default == "HND"
+    assert plan["kv_layout"].default is inspect.Parameter.empty
     assert plan["window_left"].default == -1
 
 
@@ -899,6 +900,7 @@ def test_attention_ts_context_one_shot_apis_reject_cuda_graph_capture(
             q_data_type=torch.float16,
             causal=False,
             backend="fa2",
+            kv_layout="HND",
         )
     # the legacy packed batch_prefill() variant is ragged: not paged prefill
 

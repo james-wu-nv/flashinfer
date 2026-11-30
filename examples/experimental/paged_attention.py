@@ -64,6 +64,7 @@ cfg = dict(
     q_data_type=torch.bfloat16,
     causal=True,
     lse_mode="base2",
+    kv_layout="HND",
 )
 
 # ---- 1. init-time resolution (no tensors, no wrapper) --------------------
@@ -77,6 +78,7 @@ res = resolve_paged_attention(
     page_size=PAGE,
     causal=True,
     lse_mode="base2",
+    kv_layout="HND",
 )
 print(res.explain(), "\n")
 

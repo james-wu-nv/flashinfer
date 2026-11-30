@@ -38,6 +38,7 @@ _CFG = dict(
     page_size=16,
     causal=True,
     lse_mode="base2",
+    kv_layout="HND",
 )
 
 _SHAPE = dict(
@@ -198,6 +199,7 @@ def _plan_kw(p):
         q_data_type=p["dtype"],
         causal=True,
         lse_mode="base2",
+        kv_layout="HND",
     )
 
 

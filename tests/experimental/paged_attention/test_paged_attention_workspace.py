@@ -114,6 +114,7 @@ def _plan(attn, p, backend):
         causal=True,
         lse_mode="base2",
         backend=backend,
+        kv_layout="HND",
     )
 
 
@@ -380,6 +381,7 @@ def _plan_kwargs(p, *, window_left=-1, lse_mode="base2"):
         causal=True,
         window_left=window_left,
         lse_mode=lse_mode,
+        kv_layout="HND",
     )
 
 
@@ -814,6 +816,8 @@ _M14_PLAN = dict(
     head_dim_qk=128,
     q_data_type=torch.bfloat16,
     lse_mode="base2",
+    kv_layout="HND",
+    causal=True,
 )
 _M14_CAPACITY = GraphCapacity(
     batch_size=1,
@@ -905,6 +909,8 @@ def test_workspace_overflow_of_every_candidate_is_a_value_error(monkeypatch):
             q_data_type=torch.bfloat16,
             page_size=16,
             lse_mode="base2",
+            kv_layout="HND",
+            causal=True,
         ),
         backends=("fa2", "trtllm-gen"),
     )
@@ -977,4 +983,6 @@ def test_workspace_requirements_auto_is_max_over_candidates():
             num_kv_heads=8,
             head_dim_qk=128,
             q_data_type=torch.bfloat16,
+            kv_layout="HND",
+            causal=True,
         )

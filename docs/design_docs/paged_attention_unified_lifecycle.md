@@ -131,8 +131,8 @@ eagerly from `flashinfer/_paged_attention.py` and exposes the value types
 resolve_paged_attention(
     *, device=None, cc_major=None,
     num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo=None,
-    q_data_type, kv_data_type=None, page_size, kv_layout="HND",
-    causal=True, lse_mode="none", window_left=-1,
+    q_data_type, kv_data_type=None, page_size, kv_layout, causal,
+    lse_mode="none", window_left=-1,
     kv_input_form="block_tables",
     logits_soft_cap=None, use_custom_mask=False, use_sinks=False,
     fixed_split_size=None, disable_split_kv=False,
@@ -148,6 +148,13 @@ index) or, with only `cc_major`, to that major and no device
 (`_selection._bind_device`). `max_q_len` is an optional shape hint, the
 largest number of query tokens per request the batches planned with this
 `Resolution` have; see "Level 1" under "Backend selection".
+
+`kv_layout` and `causal` have no default, here and in `plan()` and
+`workspace_requirements()`. The existing entry points disagree on both:
+`BatchPrefillWithPagedKVCacheWrapper` defaults to `"NHD"` and
+`causal=False`, `trtllm_batch_context_with_kv_cache` to `"HND"` and
+`causal=True`. A default here would silently flip one of the two for a
+caller porting from the other, so the caller states them.
 
 ### `PagedAttentionMetadata`
 
@@ -175,7 +182,7 @@ plans over one batch derive once.
 ```python
 PagedAttention(workspace_buffer, *, graph_capacity=None, use_cuda_graph=False)
 .plan(metadata, *, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo=None,
-      q_data_type, kv_data_type=None, kv_layout="HND", causal=True, window_left=-1,
+      q_data_type, kv_data_type=None, kv_layout, causal, window_left=-1,
       lse_mode="none", logits_soft_cap=None, custom_mask=None,
       use_sinks=False, fixed_split_size=None, disable_split_kv=False,
       backend="auto") -> PagedAttention
@@ -1249,7 +1256,7 @@ mode), and in graph mode the indices keep the capacity's row count.
 All of these are `plan()` arguments, capability-checked at resolve and plan
 time, and frozen by the first graph-mode plan:
 
-- `causal` (default `True`): also enforces the causal envelope. Every backend
+- `causal` (required): `True` also enforces the causal envelope. Every backend
   declares non-causal support; trtllm-gen's was measured on B200
   (`_capabilities.py` comment; `test(paged_attention): trtllm-gen non-causal
   capability by measurement`).

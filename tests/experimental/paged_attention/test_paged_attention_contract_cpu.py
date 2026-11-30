@@ -83,6 +83,8 @@ _BASE = dict(
     head_dim_qk=128,
     q_data_type=torch.bfloat16,
     page_size=16,
+    kv_layout="HND",
+    causal=True,
     lse_mode="base2",
 )
 
@@ -206,6 +208,31 @@ def test_every_semantic_plan_kwarg_is_part_of_the_key():
     assert "lse_mode" not in key_params and "custom_mask" not in resolve_params
     assert resolve_params - key_params <= {"device", "cc_major", "backend"}
     assert key_params - resolve_params <= {"cc_minor", "device_index"}
+
+
+@pytest.mark.parametrize("name", ["kv_layout", "causal"])
+def test_kv_layout_and_causal_have_no_default(no_probes, name):
+    """The existing entry points disagree on both defaults (the paged wrapper:
+    NHD and non-causal; the trtllm-gen one-shot: HND and causal), so the
+    unified calls take none: leaving one out is a TypeError, not a silent
+    choice of one of the two."""
+    from flashinfer.experimental.paged_attention import _controller
+
+    for fn in (
+        resolve_paged_attention,
+        _selection.resolve_paged_attention,
+        PagedAttention.plan,
+        PagedAttentionController.plan,
+        PagedAttention.workspace_requirements,
+        _controller.workspace_requirements,
+    ):
+        param = inspect.signature(fn).parameters[name]
+        assert param.default is inspect.Parameter.empty, fn.__qualname__
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY, fn.__qualname__
+    with pytest.raises(TypeError, match=name):
+        resolve_paged_attention(
+            cc_major=10, **{k: v for k, v in _BASE.items() if k != name}
+        )
 
 
 def test_resolution_is_frozen_and_config_matches_key(no_probes):
@@ -915,6 +942,8 @@ def test_controller_rejects_calls_before_plan_without_cuda():
             num_kv_heads=2,
             head_dim_qk=128,
             q_data_type=torch.bfloat16,
+            kv_layout="HND",
+            causal=True,
         )
 
 
@@ -1011,7 +1040,14 @@ def test_plan_checks_head_counts_alike_on_every_backend_path(
     anything is resolved or published."""
     backend = {"auto": "auto", "named": "fa2", "pinned": _resolve(10, **_HEADS)}[path]
     ctl = PagedAttentionController(torch.empty(64, dtype=torch.uint8))
-    kwargs = dict(_HEADS, head_dim_qk=128, q_data_type=torch.bfloat16, lse_mode="base2")
+    kwargs = dict(
+        _HEADS,
+        head_dim_qk=128,
+        q_data_type=torch.bfloat16,
+        lse_mode="base2",
+        kv_layout="HND",
+        causal=True,
+    )
     kwargs.update(heads)
     with pytest.raises(ValueError, match=match) as error:
         ctl.plan(_host_metadata([4, 4], [64, 64]), backend=backend, **kwargs)

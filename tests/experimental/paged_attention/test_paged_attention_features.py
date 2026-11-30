@@ -67,6 +67,7 @@ def _resolve_kw(p, **extra):
         page_size=p["page_size"],
         kv_layout=p.get("kv_layout", "HND"),
         lse_mode="base2",
+        causal=True,
     )
     kw.update(extra)
     return kw

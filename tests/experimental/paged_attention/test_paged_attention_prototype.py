@@ -380,6 +380,7 @@ def test_resolve_is_static_and_explains():
         page_size=16,
         causal=True,
         lse_mode="base2",
+        kv_layout="HND",
     )
     assert res.chosen == res.backends[0]
     assert "trtllm-gen" in res.excluded  # sm_90 excluded, with a reason
@@ -394,6 +395,8 @@ def test_resolve_is_static_and_explains():
             q_data_type=torch.bfloat16,
             page_size=16,
             backend="trtllm-gen",
+            kv_layout="HND",
+            causal=True,
         )
     # GQA violation is a contract error, not a backend error
     with pytest.raises(ValueError, match="divisible"):
@@ -404,6 +407,8 @@ def test_resolve_is_static_and_explains():
             head_dim_qk=128,
             q_data_type=torch.bfloat16,
             page_size=16,
+            kv_layout="HND",
+            causal=True,
         )
 
 
@@ -560,6 +565,7 @@ def test_resolution_pinning():
         causal=True,
         lse_mode="base2",
         backend=res,
+        kv_layout="HND",
     )
     assert attn.backend in res.backends
     # drifted config (different heads) must be rejected, not silently re-resolved
@@ -573,6 +579,7 @@ def test_resolution_pinning():
             causal=True,
             lse_mode="base2",
             backend=res,
+            kv_layout="HND",
         )
 
 
@@ -992,6 +999,7 @@ def test_warm_plan_uploads_from_pinned_memory_only(backend, input_form):
         causal=True,
         lse_mode="base2",
         backend=res,
+        kv_layout="HND",
     )
     for _ in range(2):  # warm: JIT load, first-plan allocations
         attn.plan(make_metadata(p), **spec)

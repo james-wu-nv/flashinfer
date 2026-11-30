@@ -440,6 +440,8 @@ def test_tc02_invalid_scales_rejected_before_launch(backend):
         page_size=16,
         lse_mode="base2",
         backend="auto",
+        kv_layout="HND",
+        causal=True,
     ).backends or backend not in ("fa2", "auto"):
         return
     attn8 = plan(PagedAttention(scratch_workspace(torch.device(DEVICE))), p8, backend)
@@ -790,6 +792,7 @@ def test_tc09_zero_kv_row():
         q_data_type=torch.bfloat16,
         causal=False,
         lse_mode="base2",
+        kv_layout="HND",
     )
     out, lse = run(attn, p0)
     keep, q2 = _without_request_1(p)
@@ -860,6 +863,7 @@ def test_tc09_zero_q_row(backend, kv_zero):
         q_data_type=torch.bfloat16,
         causal=True,
         lse_mode="base2",
+        kv_layout="HND",
     )
     if backend == "cake" and kv_zero:
         with pytest.raises(ValueError, match="kv_len == 0"):
@@ -898,6 +902,7 @@ def test_tc09_zero_kv_row_cake_declines(monkeypatch):
         q_data_type=torch.bfloat16,
         causal=True,
         lse_mode="base2",
+        kv_layout="HND",
     )
     _resolve_or_skip(p0, "cake")
     with pytest.raises(ValueError, match="kv_len == 0"):
@@ -951,6 +956,7 @@ def test_tc09_plan_rejections(label, over, match):
         causal=True,
         lse_mode="base2",
         backend="auto",
+        kv_layout="HND",
     )
     kw.update(over)
     attn = PagedAttention(scratch_workspace(torch.device(DEVICE)))
@@ -979,6 +985,8 @@ def test_tc09_causal_envelope_and_metadata_device():
             num_kv_heads=2,
             head_dim_qk=128,
             q_data_type=torch.bfloat16,
+            kv_layout="HND",
+            causal=True,
         )
 
 
