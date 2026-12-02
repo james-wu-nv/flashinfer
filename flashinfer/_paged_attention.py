@@ -58,8 +58,12 @@ Prototype simplifications (documented, not hidden):
   other architectures have fixed orders, of which sm_90 (the legacy
   wrapper's short-query rule, without its H100 cuDNN admission) and the
   other sm_10x parts put fa2 first for short queries.  cake is never an
-  auto candidate.  ``auto`` never times anything; ``backend="autotune"``
-  (§5.4) selects within the same set by measurement, as the MLA wrapper's
+  auto candidate.  No order counts a build: ``plan(avoid_shape_builds=True)``
+  is for callers whose shapes keep changing and moves cuDNN, which builds
+  once per declared shape, behind the other candidates of an eager plan.
+  ``auto`` never times anything;
+  ``backend="autotune"`` (§5.4) selects within the same set by
+  measurement, as the MLA wrapper's
   ``backend="autotune"`` does: ``plan()`` prepares every candidate that
   accepts the batch and the first ``run()`` selects one, from the autotuner
   cache or, inside ``flashinfer.autotune(True)``, by profiling them on the
@@ -539,6 +543,7 @@ class PagedAttention:
         fixed_split_size: Optional[int] = None,
         disable_split_kv: bool = False,
         backend: Union[str, "Resolution"] = "auto",
+        avoid_shape_builds: bool = False,
     ) -> "PagedAttention":
         """Plan one batch.
 
@@ -649,6 +654,30 @@ class PagedAttention:
           warm up first.  The selecting ``run()`` cannot be under CUDA graph
           capture; in CUDA-graph mode a re-plan is refused until it has
           run, and the selected backend is what the instance freezes.
+        - ``avoid_shape_builds``: for a caller whose batch shapes keep
+          changing, a serving loop.  cuDNN builds once for every shape an
+          eager plan declares to it, inside the first ``run()`` of that
+          shape.  The shape is the batch size, a query bound and a KV
+          bound: the metadata's ``max_kv_len`` rounded up to a power of
+          two, and its ``max_q_len``, which above 64 tokens and for a GQA
+          group that divides 128 is rounded up to whole tiles of
+          ``128 // group`` tokens, at least 128, and is exact otherwise.  A build
+          takes about 0.8 s on GB200 with cuDNN 9.27 and about 54 ms on
+          B200 with cuDNN 9.24, a ``run()`` of a shape already built 0.1 to
+          0.4 ms, and the cuDNN frontend keeps the 256 graphs built last.
+          ``"auto"`` ranks by the ``run()`` time of a built shape, as the
+          legacy wrapper's ``auto`` does, and so puts cuDNN first in part
+          of the SM100 shape space (the legacy wrapper's head-dim-128
+          admission); that pays off where the shapes repeat.  ``True``
+          moves cuDNN behind every other candidate of an eager ``"auto"``
+          plan (or of a Resolution with several candidates) and changes
+          nothing else in the order: cuDNN is taken only when the others
+          decline the batch.  The batches it led go to trtllm-gen or fa2,
+          which costs ``run()`` time once the shapes are built (the
+          package README, "Backend selection", has the measurement).  No
+          effect on a named backend, on ``"autotune"``, or in CUDA-graph
+          mode, where the declared shape is the capacity's and is built
+          once, before the capture.
 
         Publication is transactional: a failing ``plan()`` leaves the previous
         plan runnable (see ``experimental/paged_attention/_controller.py`` for
@@ -676,6 +705,7 @@ class PagedAttention:
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
             backend=backend,
+            avoid_shape_builds=avoid_shape_builds,
         )
         return self
 

@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import torch
 
 from ._auto_policy import (
+    _SHAPE_BUILD_BACKENDS,
     _PlanFacts,
     _RunArgs,
     autotune_workload,
@@ -322,6 +323,7 @@ class PagedAttentionController:
         # and what the last plan could choose from, in the order it walked them
         self._trace: List[Tuple[str, str, str]] = []
         self._order: Tuple[str, ...] = ()
+        self._ranked_last: Tuple[str, ...] = ()
         # autotune: the workload key and every planned candidate (name,
         # backend, meta, derived) in the auto policy's order, until the first
         # run() selects one
@@ -372,6 +374,7 @@ class PagedAttentionController:
         fixed_split_size: Optional[int] = None,
         disable_split_kv: bool = False,
         backend: Union[str, Resolution] = "auto",
+        avoid_shape_builds: bool = False,
     ) -> None:
         _expect(
             isinstance(metadata, PagedAttentionMetadata),
@@ -409,6 +412,10 @@ class PagedAttentionController:
             )
         use_sinks = bool(use_sinks)
         _expect_split_kv_control(fixed_split_size, disable_split_kv)
+        _expect(
+            isinstance(avoid_shape_builds, bool),
+            f"avoid_shape_builds must be a bool, got {avoid_shape_builds!r}",
+        )
 
         if isinstance(backend, Resolution):
             # Level-1 pinning (proposal §5.3): verify the plan config AND the
@@ -575,6 +582,9 @@ class PagedAttentionController:
                 use_cuda_graph=gb is not None,
                 qo_indptr=metadata.qo_indptr_cpu,
                 kv_seq_lens=metadata.kv_seq_lens_cpu,
+                # autotune measures every candidate inside a warm-up step,
+                # builds included, and keys its cache on their order
+                avoid_shape_builds=avoid_shape_builds and not resolution.autotune,
             )
             candidates = plan_order(candidates, self._device_binding()[:2], facts)
             prepare_all = resolution.autotune
@@ -747,6 +757,13 @@ class PagedAttentionController:
         self._trace = trace
         # on a graph-mode re-plan this is the frozen backend alone
         self._order = candidates
+        # for explain(): the backends avoid_shape_builds keeps at the end of
+        # this order, whether or not they were there already
+        self._ranked_last = (
+            tuple(b for b in candidates if b in _SHAPE_BUILD_BACKENDS)
+            if facts is not None and facts.avoid_shape_builds and gb is None
+            else ()
+        )
         self._meta = meta
         self._derived = derived
         self._planned = True
@@ -1111,9 +1128,14 @@ class PagedAttentionController:
         )
         if self._autotune and self._tuning is None:
             pending = f" (selected {self._backend_name})"
+        moved = (
+            f" (avoid_shape_builds: {list(self._ranked_last)} ranked last)"
+            if self._ranked_last
+            else ""
+        )
         lines = [
             f"chosen: {self.backend}{pending}",
-            f"plan-time order: {list(self._order)}",
+            f"plan-time order: {list(self._order)}{moved}",
             "plan-time trace:",
         ]
         for name, phase, reason in self._trace:

@@ -244,7 +244,8 @@ derives it from its capacity, the same for every re-plan. The stable
 wrapper's `batch_invariant=True` class is a separate mechanism and is not
 reachable through this API.
 
-cuDNN finalizes one execution plan per declared shape (about 5 ms), so an
+cuDNN finalizes one execution plan per declared shape (the cost is under
+"Backend selection": about 0.8 s on GB200 with cuDNN 9.27), so an
 eager cuDNN plan declares a shape class instead of the batch's exact maxes,
 on every architecture (the legacy wrapper does so only where its `auto`
 selects cuDNN on Blackwell; design doc, known limitation D5):
@@ -252,8 +253,10 @@ the KV bound rounds up to the next power of two, and a query bound above 64
 tokens rounds up to whole `128 // (num_qo_heads // num_kv_heads)`-token
 tiles, at least 128, when that GQA group divides 128. The plans of a serving
 loop whose KV grows every step then share one cuDNN plan per class: a new one
-is built only when the KV bound crosses a power of two. The per-request
-lengths stay the actual ones. Such a plan binds a page table of its own at
+is built when the KV bound crosses a power of two, when the query bound
+changes tile count (or changes at all, where it is not tiled: up to 64
+tokens, or a GQA group that does not divide 128), or when the batch size
+changes. The per-request lengths stay the actual ones. Such a plan binds a page table of its own at
 the class width, built on the device at `plan()` from each request's own
 pages, so the columns of the caller's table past a request's pages do not
 reach cuDNN. In CUDA-graph mode the backend declares the capacity's bounds
@@ -380,6 +383,46 @@ with fa2 first when `max_q_len` is at most 16; SM8x and SM12x
 `fa2, cudnn`, whatever the shape. `max_q_len` is the declared bound
 here too (the capacity's in CUDA-graph mode). Only the SM100 rule is fitted
 to measurements of this API.
+
+No order counts a build. cuDNN is the candidate with a cost per shape: it
+builds once for every shape an eager plan declares to it (the batch size and
+the two bounds described under "Limitations"), inside the first `run()` of
+that shape. Over 20 prefill steps shaped like an engine's (bf16, 16 / 8
+heads, head dimension 128, page size 16, one to eight requests, 96 to 2048
+query tokens over 2048 to 8192 keys) on GB200 with cuDNN 9.27, each row the
+first cuDNN user of its process (two runs each, the legacy row one):
+
+| plans | steps on cuDNN | builds | first `run()` of the 20 steps, summed |
+| --- | --- | --- | --- |
+| `backend="cudnn"` | 20 | 13 | 11.1 s, 11.2 s |
+| `auto` | 16 | 10 | 8.8 s, 9.3 s |
+| `auto` with `avoid_shape_builds=True` | 0 | 0 | 5 ms |
+| legacy wrapper, `backend="auto"` | 19 | 12 | 10.2 s |
+
+A build takes 0.77 to 0.89 s there (1.3 to 1.6 s for the first of a
+process) and about 54 ms on B200 with cuDNN 9.24; a `run()` of a shape
+already built takes 0.1 to 0.4 ms. The cuDNN frontend keeps the 256 graphs
+built last.
+
+A caller whose shapes keep changing passes `plan(avoid_shape_builds=True)`.
+An eager `auto` plan then keeps its order with cuDNN moved behind every
+other candidate and takes cuDNN only when the others decline the batch
+(`explain()` names it on the order line). On SM100 that is the order of
+rules 2 and 3, except that a small-kernel batch of rule 1 keeps trtllm-gen
+first. Once the shapes are built the argument costs `run()` time on the
+batches cuDNN led, whichever backend takes them. Over a second pass of the
+steps above (two runs, one sample per step) a `run()` after the first of
+each plan takes 0.38 to 0.47 ms against 0.19 to 0.27 ms on the four ragged
+multi-request steps that go to fa2, and 0.13 to 0.20 ms against 0.16 to
+0.24 ms on the twelve that go to trtllm-gen; over the 20 steps 4.4 ms with
+the argument, 3.7 and 4.4 ms without. Over the 208 eager shapes of the
+comparison lists that cuDNN leads (each backend named), the 178 that go to
+trtllm-gen take 0.82 to 2.07 of cuDNN's `run()` time (geometric mean 1.07,
+the largest at 32768 keys) and the 30 that go to fa2 0.67 to 3.67 (mean
+1.43). The argument is not part of a
+`Resolution`, and it has no effect on a named backend, on `"autotune"`, or
+on a CUDA-graph instance, which declares one shape, its capacity's, and
+builds it once before the capture.
 
 The `max_q_len` hint of `resolve_paged_attention`
 is a promise about the batches planned with the Resolution: they have at most

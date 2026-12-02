@@ -185,7 +185,7 @@ PagedAttention(workspace_buffer, *, graph_capacity=None, use_cuda_graph=False)
       q_data_type, kv_data_type=None, kv_layout, causal, window_left=-1,
       lse_mode="none", logits_soft_cap=None, custom_mask=None,
       use_sinks=False, fixed_split_size=None, disable_split_kv=False,
-      backend="auto") -> PagedAttention
+      backend="auto", avoid_shape_builds=False) -> PagedAttention
 .run(q, kv_cache, *, out=None, lse=None, sm_scale=None,
      k_scale=None, v_scale=None, sinks=None) -> (out, lse)
 .explain() -> str
@@ -675,6 +675,35 @@ The mirrors are read on every call and never fetched from the device; a
 device tensor in their place is treated as absent. A
 `PagedAttentionMetadata` always carries both mirrors.
 
+One more fact is the caller's: `avoid_shape_builds`, the `plan()` argument of
+that name. No order below counts a build. cuDNN builds once per declared
+shape, in the first `run()` of an eager plan with a new one (see "Page-table
+ABI per backend" for the shape and the measured cost), so its rank holds
+where the shapes repeat. With the argument an eager plan gets its order with
+the backends of `_auto_policy._SHAPE_BUILD_BACKENDS` (cuDNN) moved to the
+end, after every other candidate, including a member of a `Resolution` that
+the policy does not rank (`ordered_backends`, `plan_order`), and cuDNN is
+planned only when the others decline the batch.
+Nothing else moves. On SM100 the rest is therefore the trtllm-gen / fa2
+order of the rule below, with one exception: an eager small-kernel batch
+inside the cuDNN region keeps trtllm-gen first, as it has without the
+argument, also where the trtllm-gen / fa2 rule alone ranks fa2 first (in
+that cell the pair's order depends on the cuDNN gate although cuDNN is
+last). The price is `run()` time, once their shapes are built, on the
+batches cuDNN led, whichever backend takes them. Over the 208 eager shapes
+of the comparison lists that cuDNN leads, the 178 that go to trtllm-gen
+take 0.82 to 2.07 of cuDNN's `run()` time (geometric mean 1.07) and the 30
+that go to fa2 0.67 to 3.67 (mean 1.43); on the 20 measured steps, the four
+ragged multi-request steps that go from cuDNN to fa2 take 0.38 to 0.47 ms a
+`run()` against 0.19 to 0.27 ms (`_auto_policy._SHAPE_BUILD_BACKENDS` has
+the table). The argument is a selection argument like `backend`, not
+configuration: a `Resolution` does not pin it, and one `Resolution` serves
+plans with and without it. The
+controller does not pass it on for `backend="autotune"`, which measures the
+candidates, builds included, in a warm-up step and keys its cache on their
+order. A CUDA-graph plan keeps its order: it declares the capacity, one
+shape for every batch of the bucket, built once before the capture.
+
 #### The SM100 rule
 
 Only exact SM100, compute capability `(10, 0)`, has a measured rule. Below,
@@ -1020,7 +1049,9 @@ candidate tried: `name [preflight]: accepted` or the decline reason) and the
 `Resolution.explain()` text (the device the resolution answers for, the
 candidates in resolve-time order, each exclusion reason, and the pinned
 configuration by argument name). The trace and the order are also available as
-`PagedAttentionController.selection_trace` and `.selection_order`.
+`PagedAttentionController.selection_trace` and `.selection_order`. When
+`avoid_shape_builds` applies to an eager plan, the order line names the
+backends it keeps last, whether or not they were last already.
 
 The walked order is the auto policy's order for an eager plan and for a
 graph-mode plan made before a backend is frozen. Once a graph-mode backend
@@ -1172,8 +1203,19 @@ with the constraint named.
   declares and which table it binds depend on the mode:
   - Eager: the plan declares a shape class, not the batch's exact maxes
     (`_declared_bounds`). cuDNN finalizes one execution plan per declared
-    `(max_q, max_kv)`, about 5 ms each, and the longest KV of a serving loop
-    grows every step, so exact maxes would build a plan on every step. KV
+    batch size and `(max_q, max_kv)`, inside the first `run()` that needs
+    it, and the longest KV of a serving loop grows every step, so exact
+    maxes would build a plan on every step. Over 20 prefill steps shaped
+    like an engine's (bf16, 16 / 8 heads, head dim 128, page 16, one to
+    eight requests, 2026-12-02) the classes below still build on 13 when
+    cuDNN is named, on 10 of the 16 steps `auto` gives it, and on 12 of the
+    19 the legacy wrapper's `auto` gives it. A build takes 0.77 to 0.89 s
+    on GB200 with cuDNN 9.27 / cudnn-frontend 1.32.2 (1.3 to 1.6 s for the
+    first of a process) and about 54 ms on B200 with cuDNN 9.24, a `run()`
+    of a class already built 0.1 to 0.4 ms. The frontend's graph cache holds 256
+    graphs, oldest out first. `plan(avoid_shape_builds=True)` ranks cuDNN
+    last, so an eager `auto` plan reaches these builds only when every
+    other candidate declines the batch (see "Level 2: the auto policy"). KV
     rounds up to the next power of two. A longest query above 64 tokens,
     with a GQA group that divides 128, rounds up to whole
     `128 // group`-token query tiles, at least 128; up to 64 tokens the Q

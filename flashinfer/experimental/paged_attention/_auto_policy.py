@@ -29,6 +29,43 @@ from ._contracts import _expect
 # ``cake`` is deliberately absent on every architecture: it runs only when
 # pinned by name.
 _AUTO_BACKEND_CANDIDATES = ("fa2", "fa3", "trtllm-gen", "cudnn")
+# Backends that build once per declared shape, in the first run() that sees
+# it, and not once per kernel variant.  cuDNN finalizes an execution plan for
+# every (batch size, query bound, KV bound) an eager plan declares (the
+# classes of ``_CudnnBackend._declared_bounds``).  Measured over 20 prefill
+# steps shaped like an engine's (bf16, 16 / 8 heads, head dim 128, page 16,
+# one to eight requests, 96 to 2048 query tokens over 2048 to 8192 keys) on
+# GB200 with cuDNN 9.27 / cudnn-frontend 1.32.2, 2026-12-02.  Each row is the
+# first cuDNN user of its process; the time is the first run() of every
+# step, between synchronizes, summed (two runs each, the legacy row one):
+#
+#   plans                          on cuDNN  builds  first run() of 20 steps
+#   backend="cudnn"                      20      13           11.1 s, 11.2 s
+#   auto                                 16      10             8.8 s, 9.3 s
+#   auto, avoid_shape_builds              0       0                    5 ms
+#   legacy wrapper, backend="auto"       19      12                  10.2 s
+#
+# A build takes 0.77 to 0.89 s (the first of a process 1.3 to 1.6 s; about
+# 54 ms and 273 ms on B200 with cuDNN 9.24), a run() of a class already built
+# 0.1 to 0.4 ms.  The frontend keeps 256 graphs per process, oldest out
+# first, so a process that meets more classes than that builds some of them
+# again.
+#
+# The orders below are fitted to run() times of built graphs: they hold
+# where the classes repeat.  A caller whose classes keep changing moves these
+# backends behind the others (``_PlanFacts.avoid_shape_builds``).  With every
+# class built that costs run() time where cuDNN led, whichever backend
+# follows.  Over a second pass of the same steps (two runs, one sample per
+# step) a run() after the first of each plan takes 0.38 to 0.47 ms against
+# 0.19 to 0.27 ms on the four ragged multi-request steps that go from cuDNN
+# to fa2, and 0.13 to 0.20 ms against 0.16 to 0.24 ms on the twelve that go
+# to trtllm-gen; over the 20 steps 4.4 ms with the argument, 3.7 and 4.4 ms
+# without.  Over the 208 eager shapes of the comparison lists that cuDNN
+# leads (the data of the SM100 rule below, each backend named), new run()
+# time / cuDNN run() time is 0.82-2.07 on the 178 that go to trtllm-gen
+# (geometric mean 1.07, the largest at 32768 keys) and 0.67-3.67 on the 30
+# that go to fa2 (mean 1.43).
+_SHAPE_BUILD_BACKENDS = ("cudnn",)
 
 _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
 
@@ -53,7 +90,9 @@ class _PlanFacts:
     graph capacity's in CUDA-graph mode.  ``qo_indptr`` / ``kv_seq_lens`` are
     the batch's host mirrors when it has them; they are read on every call
     (callers may mutate them in place) and a device tensor is treated as
-    absent, never read back.
+    absent, never read back.  ``avoid_shape_builds`` is the plan() argument
+    of that name as the controller passes it on, False under autotune
+    (``ordered_backends`` and ``plan_order`` apply it).
     """
 
     batch_size: int
@@ -76,6 +115,7 @@ class _PlanFacts:
     use_cuda_graph: bool
     qo_indptr: Optional[torch.Tensor] = None
     kv_seq_lens: Optional[torch.Tensor] = None
+    avoid_shape_builds: bool = False
 
     def __post_init__(self):
         for name in (
@@ -553,7 +593,29 @@ def ordered_backends(
     (``_selection.HEURISTIC_ORDER``) evaluated on the plan's ``max_q_len``
     in place of the hint, SM8x and SM12x fa2 then cuDNN whatever the shape.
     An unknown major gets the default order.
+
+    With ``facts.avoid_shape_builds`` an eager plan gets the same order with
+    the backends that build per declared shape (``_SHAPE_BUILD_BACKENDS``)
+    moved to the end: still candidates, taken when every other one declines
+    the batch.  Nothing else moves: inside the SM100 cuDNN region an eager
+    small-kernel batch keeps trtllm-gen first, as without the argument.  A
+    CUDA-graph plan keeps the order: it declares its capacity, one shape for
+    every batch of the bucket, built once before the capture.
     """
+    return _shape_builds_last(_architecture_order(compute_capability, facts), facts)
+
+
+def _shape_builds_last(order: Tuple[str, ...], facts: _PlanFacts) -> Tuple[str, ...]:
+    if not facts.avoid_shape_builds or facts.use_cuda_graph:
+        return order
+    return tuple(b for b in order if b not in _SHAPE_BUILD_BACKENDS) + tuple(
+        b for b in order if b in _SHAPE_BUILD_BACKENDS
+    )
+
+
+def _architecture_order(
+    compute_capability: Tuple[int, int], facts: _PlanFacts
+) -> Tuple[str, ...]:
     major, _minor = compute_capability
     if compute_capability == (10, 0):
         return ordered_sm100_backends(facts)
@@ -579,11 +641,14 @@ def plan_order(
     each plan() until one succeeds and freezes the backend; it does not ask
     for a single candidate.  The set is never changed: a member the policy
     does not rank (a caller's own Resolution may carry one, ``cake`` for
-    instance) keeps its place after the ranked ones.
+    instance) keeps its place after the ranked ones, and ahead of the
+    backends ``facts.avoid_shape_builds`` moves to the end.
     """
     order = ordered_backends(compute_capability, facts)
-    return tuple(b for b in order if b in candidates) + tuple(
-        b for b in candidates if b not in order
+    return _shape_builds_last(
+        tuple(b for b in order if b in candidates)
+        + tuple(b for b in candidates if b not in order),
+        facts,
     )
 
 

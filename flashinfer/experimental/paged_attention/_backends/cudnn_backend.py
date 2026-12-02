@@ -21,7 +21,7 @@ That functional entry remains the fallback where no plan can be staged (a
 cuDNN without the direct token-offset path) and the packed-LSE probe.
 
 Declared shape: an eager plan declares a shape class rather than the batch's
-exact maxes, so the plans of a serving loop share one cuDNN graph
+exact maxes, so the plans of a serving loop share one cuDNN graph per class
 (``_CudnnBackend._declared_bounds``), and binds a table of its own at the
 class width, each request's own pages, instead of the caller's
 (``_CudnnBackend._own_pages_table``).  CUDA-graph mode declares its capacity
@@ -219,11 +219,15 @@ class _CudnnBackend:
     def _declared_bounds(self, meta: PlanMetadata) -> Tuple[int, int]:
         """``(graph_q, graph_kv)``: the per-request bounds declared to cuDNN.
 
-        cuDNN finalizes one execution plan per declared shape (about 5 ms),
-        and in a serving loop the longest KV grows every step, so the batch's
-        exact maxes would declare a new shape on every step.  An eager plan
-        declares a shape class instead; the per-request lengths stay the
-        actual ones and mask the live tokens.
+        cuDNN finalizes one execution plan per declared shape, in the first
+        run() that needs it (about 0.8 s on GB200 with cuDNN 9.27, about
+        54 ms on B200 with cuDNN 9.24; ``_auto_policy._SHAPE_BUILD_BACKENDS``
+        has the measurement), and in a serving loop the longest KV grows
+        every step, so the batch's exact maxes would declare a new shape on
+        every step.  An eager plan declares a shape class instead; the
+        per-request lengths stay the actual ones and mask the live tokens.
+        The batch size is part of the shape as well: the tensors the graph
+        binds have it.
 
         - KV: the next power of two, whatever the paging form and the width
           of the caller's table: cuDNN binds a table of the class width that

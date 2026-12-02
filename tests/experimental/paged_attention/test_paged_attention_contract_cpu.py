@@ -226,8 +226,12 @@ def test_every_semantic_plan_kwarg_is_part_of_the_key():
     # use_custom_mask; the key stores whether an LSE is requested (need_lse),
     # not the lse_mode that asks for it
     plan_to_key = {"lse_mode": "need_lse", "custom_mask": "use_custom_mask"}
+    # the two selection arguments are not configuration: ``backend`` names
+    # the candidates and ``avoid_shape_builds`` only reorders them, per plan
+    selection = {"backend", "avoid_shape_builds"}
     for plan in (PagedAttentionController.plan, PagedAttention.plan):
-        plan_params = names(plan) - {"self", "metadata", "backend"}
+        plan_params = names(plan) - {"self", "metadata"} - selection
+        assert selection <= names(plan), plan.__qualname__
         assert not plan_params & retired, plan.__qualname__
         missing = {plan_to_key.get(p, p) for p in plan_params} - key_params
         assert not missing, (

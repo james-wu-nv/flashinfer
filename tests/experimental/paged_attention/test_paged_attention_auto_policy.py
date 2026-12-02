@@ -13,12 +13,14 @@ Three layers, mirroring ``tests/attention/test_mla_auto_backend.py``:
 3. Execution (GPU): auto against the fp32 oracle, eager and under capture /
    re-plan / replay.  No test here asserts which backend the rule picks: the
    lifetime tests put a named candidate first (``_force_first``) and check
-   that it ran, and the two tests that keep the real rule check numbers only.
+   that it ran, and the tests that keep the real rule check the numbers
+   and, with ``avoid_shape_builds``, that cuDNN is walked last.
 
-Only the layer-1 tables (``_SM100_TABLE``, ``test_sm100_fallback_order``)
-depend on the fitted trtllm-gen / fa2 thresholds of SM100.  Layer 2 ranks
-that pair with a stand-in (``_layer2_sm100_rule``) and layer 3 injects the
-order, so a re-fit touches the tables alone.
+Only the layer-1 tables (``_SM100_TABLE``, ``test_sm100_fallback_order``,
+``test_avoid_shape_builds_moves_nothing_else_on_sm100``) depend on the
+fitted trtllm-gen / fa2 thresholds and small-kernel cell of SM100.  Layer 2
+ranks that pair with a stand-in (``_layer2_sm100_rule``) and layer 3 injects
+the order, so a re-fit touches the tables alone.
 """
 
 import dataclasses
@@ -1104,6 +1106,95 @@ def test_plan_order_never_changes_the_candidate_set(cudnn_qualified):
     assert plan_order(("fa2",), (10, 0), facts) == ("fa2",)
 
 
+# (compute capability, q_lens, kv_lens, _facts overrides): cuDNN leads, is
+# second, is in the middle or is already last in the order the facts get
+_SHAPE_BUILD_CASES = [
+    ((10, 0), [128], [16384], {}),  # region: cudnn, fa2, trtllm-gen
+    ((10, 0), [256] * 2, [8192] * 2, dict(hq=64, hk=8)),  # cudnn, trtllm-gen, fa2
+    ((10, 0), [256] * 2, [2048] * 2, dict(hq=64, hk=8)),  # trtllm-gen, cudnn, fa2
+    ((10, 0), [252], [131072], {}),  # outside the region: cuDNN is last already
+    ((10, 3), [128], [16384], {}),  # trtllm-gen, cudnn, fa2
+    ((10, 3), [16], [16384], {}),  # fa2, trtllm-gen, cudnn
+    ((9, 0), [128], [16384], {}),  # fa3, fa2, cudnn
+    ((8, 0), [128], [16384], {}),  # fa2, cudnn
+    ((12, 0), [128], [16384], {}),
+    ((11, 0), [128], [16384], {}),  # the default order
+]
+
+
+@pytest.mark.parametrize("cc,q_lens,kv_lens,over", _SHAPE_BUILD_CASES, ids=str)
+def test_avoid_shape_builds_ranks_cudnn_last(
+    cudnn_qualified, cc, q_lens, kv_lens, over
+):
+    """An eager plan that avoids per-shape builds gets its own order with
+    cuDNN moved to the end: nothing is dropped and nothing else moves."""
+    default = ordered_backends(cc, _facts(q_lens, kv_lens, **over))
+    facts = _facts(q_lens, kv_lens, avoid_shape_builds=True, **over)
+    order = ordered_backends(cc, facts)
+    assert order == tuple(b for b in default if b != "cudnn") + ("cudnn",)
+    assert sorted(order) == sorted(_AUTO_BACKEND_CANDIDATES)
+    assert ordered_backends(cc, facts) == order
+    # ... and the pinned set is ranked within, as without the argument
+    assert plan_order(("cudnn", "fa2"), cc, facts) == ("fa2", "cudnn")
+    assert plan_order(("cudnn",), cc, facts) == ("cudnn",)
+    # ... also behind a member the policy does not rank
+    assert plan_order(("cake", "cudnn", "fa2"), cc, facts) == ("fa2", "cake", "cudnn")
+    assert plan_order(("cake", "cudnn"), cc, facts) == ("cake", "cudnn")
+
+
+def test_avoid_shape_builds_moves_nothing_else_on_sm100(monkeypatch):
+    """On SM100 the rest of the order is what rules 2 and 3 give the same
+    batch outside the cuDNN region, with one exception.  An eager
+    small-kernel batch inside the region keeps trtllm-gen first, as it has
+    without the argument, also where rules 2 and 3 alone rank fa2 first."""
+    batches = [
+        _facts([128], [16384]),
+        _facts([256] * 2, [8192] * 2, hq=64, hk=8),
+        _facts([256] * 2, [2048] * 2, hq=64, hk=8),
+        _facts([1024], [32768], hq=8, hk=1),
+    ]
+    small_kernel = _facts([128], [4096], hq=16, hk=4)  # 16 rows: fa2 by rule 3
+
+    def avoiding(facts):
+        return ordered_backends(
+            (10, 0), dataclasses.replace(facts, avoid_shape_builds=True)
+        )
+
+    monkeypatch.setattr(_auto_policy, "_cudnn_supports_paged_auto", lambda: True)
+    assert all(_in_sm100_cudnn_region(facts) for facts in [*batches, small_kernel])
+    avoided = [avoiding(facts) for facts in batches]
+    assert ordered_backends((10, 0), small_kernel) == (
+        "trtllm-gen",
+        "cudnn",
+        "fa2",
+        "fa3",
+    )
+    assert avoiding(small_kernel) == ("trtllm-gen", "fa2", "fa3", "cudnn")
+    monkeypatch.setattr(_auto_policy, "_cudnn_supports_paged_auto", lambda: False)
+    assert not any(_in_sm100_cudnn_region(facts) for facts in [*batches, small_kernel])
+    assert avoided == [ordered_backends((10, 0), facts) for facts in batches]
+    assert ordered_backends((10, 0), small_kernel) == (
+        "fa2",
+        "trtllm-gen",
+        "fa3",
+        "cudnn",
+    )
+
+
+@pytest.mark.parametrize("cc,q_lens,kv_lens,over", _SHAPE_BUILD_CASES, ids=str)
+def test_avoid_shape_builds_leaves_graph_plans_alone(
+    cudnn_qualified, cc, q_lens, kv_lens, over
+):
+    """A CUDA-graph plan declares its capacity, one shape per bucket, built
+    once before the capture: its order does not change."""
+    facts = _facts(q_lens, kv_lens, graph=True, **over)
+    avoiding = dataclasses.replace(facts, avoid_shape_builds=True)
+    assert ordered_backends(cc, avoiding) == ordered_backends(cc, facts)
+    assert plan_order(("fa2", "cudnn"), cc, avoiding) == plan_order(
+        ("fa2", "cudnn"), cc, facts
+    )
+
+
 def test_resolve_excludes_cake_from_auto_only(monkeypatch):
     monkeypatch.setattr(
         _selection, "PROBES", {name: (lambda device: None) for name in CAPABILITIES}
@@ -1445,6 +1536,7 @@ _DEFAULT_FACTS = dict(
     logits_soft_cap=None,
     use_custom_mask=False,
     use_sinks=False,
+    avoid_shape_builds=False,
 )
 
 
@@ -1487,6 +1579,10 @@ _PLAN_ARGUMENTS = {
     ),
     "fp8-kv": (dict(kv_data_type=_FP8), dict(kv_data_type=_FP8)),
     "d192/128": (dict(head_dim_qk=192, head_dim_vo=128), dict(head_dim_qk=192)),
+    "avoid-shape-builds": (
+        dict(avoid_shape_builds=True),
+        dict(avoid_shape_builds=True),
+    ),
 }
 
 
@@ -1665,6 +1761,138 @@ def test_eager_replan_reselects(planners):
         assert attn.backend == order[0]
         assert list(attn.selection_order) == order
     assert planners.plans == ["trtllm-gen", "fa2", "cudnn", "trtllm-gen"]
+
+
+_CUDNN_LAST = ["fa2", "trtllm-gen", "cudnn"]  # _CUDNN_ORDER, cuDNN moved to the end
+
+
+def test_avoid_shape_builds_at_plan(planners):
+    """The argument is read on each eager plan: cuDNN goes to the end of the
+    order, explain() says so, and the next plan without it ranks as before."""
+    attn = planners.controller()
+    attn.plan(_host_metadata(*_CUDNN_BATCH), avoid_shape_builds=True, **_HOST_KW)
+    assert attn.backend == "fa2"
+    assert list(attn.selection_order) == _CUDNN_LAST
+    assert planners.preflights == planners.plans == ["fa2"]
+    assert attn.selection_trace == (("fa2", "preflight", "accepted"),)
+    assert (
+        f"plan-time order: {_CUDNN_LAST} (avoid_shape_builds: ['cudnn'] ranked last)"
+        in attn.explain()
+    )
+    attn.plan(_host_metadata(*_CUDNN_BATCH), **_HOST_KW)
+    assert attn.backend == "cudnn"
+    assert list(attn.selection_order) == _CUDNN_ORDER
+    assert "avoid_shape_builds" not in attn.explain()
+    # a batch outside the region keeps its order, cuDNN last as before; the
+    # note names what the argument keeps last, moved or not
+    attn.plan(_host_metadata(*_TRTLLM_BATCH), avoid_shape_builds=True, **_HOST_KW)
+    assert list(attn.selection_order) == _TRTLLM_ORDER
+    assert (
+        f"plan-time order: {_TRTLLM_ORDER} (avoid_shape_builds: ['cudnn'] ranked last)"
+        in attn.explain()
+    )
+
+
+def test_avoid_shape_builds_keeps_cudnn_as_the_last_resort(planners):
+    """cuDNN stays a candidate: it is planned when the others decline."""
+    planners.decline("fa2", "trtllm-gen")
+    attn = planners.controller()
+    attn.plan(_host_metadata(*_CUDNN_BATCH), avoid_shape_builds=True, **_HOST_KW)
+    assert attn.backend == "cudnn"
+    assert planners.preflights == _CUDNN_LAST and planners.plans == ["cudnn"]
+
+
+def test_avoid_shape_builds_within_a_pinned_set(planners):
+    cfg = dict(_HOST_KW, cc_major=10, page_size=16)
+    resolution = _resolve(**cfg)
+    attn = planners.controller()
+    attn.plan(
+        _host_metadata(*_CUDNN_BATCH),
+        backend=resolution,
+        avoid_shape_builds=True,
+        **_HOST_KW,
+    )
+    assert list(attn.selection_order) == _CUDNN_LAST
+    # the argument is not part of what a Resolution pins: the same one serves
+    # plans with and without it
+    attn.plan(_host_metadata(*_CUDNN_BATCH), backend=resolution, **_HOST_KW)
+    assert list(attn.selection_order) == _CUDNN_ORDER
+    narrowed = dataclasses.replace(resolution, backends=("cudnn", "fa2"))
+    attn.plan(
+        _host_metadata(*_CUDNN_BATCH),
+        backend=narrowed,
+        avoid_shape_builds=True,
+        **_HOST_KW,
+    )
+    assert attn.selection_order == ("fa2", "cudnn")
+    # a set without cuDNN has nothing to move, and no note
+    without = dataclasses.replace(resolution, backends=("trtllm-gen", "fa2"))
+    attn.plan(
+        _host_metadata(*_CUDNN_BATCH),
+        backend=without,
+        avoid_shape_builds=True,
+        **_HOST_KW,
+    )
+    assert attn.selection_order == ("fa2", "trtllm-gen")
+    assert "avoid_shape_builds" not in attn.explain()
+
+
+def test_avoid_shape_builds_reaches_the_controller_through_the_facade(planners):
+    from flashinfer.prefill import PagedAttention
+
+    attn = PagedAttention(torch.empty(8, dtype=torch.uint8))
+    attn.plan(_host_metadata(*_CUDNN_BATCH), avoid_shape_builds=True, **_HOST_KW)
+    assert list(attn._impl.selection_order) == _CUDNN_LAST
+    attn.plan(_host_metadata(*_CUDNN_BATCH), **_HOST_KW)
+    assert list(attn._impl.selection_order) == _CUDNN_ORDER
+
+
+def test_avoid_shape_builds_does_not_apply_to_autotune(planners, policy_calls):
+    """autotune measures its candidates, builds included, and keys its cache
+    on the order it walked them in: the policy is not told."""
+    planners.decline("fa2", "trtllm-gen")  # one accepted: no workload is keyed
+    attn = planners.controller()
+    attn.plan(
+        _host_metadata(*_CUDNN_BATCH),
+        backend="autotune",
+        avoid_shape_builds=True,
+        **_HOST_KW,
+    )
+    ((_, _, facts),) = policy_calls
+    assert facts.avoid_shape_builds is False
+    assert planners.preflights == _CUDNN_ORDER
+    assert "avoid_shape_builds" not in attn.explain()
+
+
+def test_avoid_shape_builds_does_not_apply_to_a_named_backend(planners):
+    attn = planners.controller()
+    attn.plan(
+        _host_metadata(*_CUDNN_BATCH),
+        backend="cudnn",
+        avoid_shape_builds=True,
+        **_HOST_KW,
+    )
+    assert attn.backend == "cudnn" and attn.selection_order == ("cudnn",)
+    assert "avoid_shape_builds" not in attn.explain()
+
+
+def test_avoid_shape_builds_does_not_apply_in_graph_mode(planners):
+    """The first graph-mode plan ranks on the capacity and freezes cuDNN, as
+    without the argument; the capacity is the one shape it declares."""
+    attn = planners.controller(use_cuda_graph=True)
+    attn.plan(_host_metadata(*_CUDNN_BATCH), avoid_shape_builds=True, **_HOST_KW)
+    assert attn.backend == "cudnn"
+    assert list(attn.selection_order) == _CUDNN_ORDER
+    assert "avoid_shape_builds" not in attn.explain()
+
+
+@pytest.mark.parametrize("value", [1, 0, None, "yes"])
+def test_avoid_shape_builds_must_be_a_bool(planners, value):
+    with pytest.raises(ValueError, match="avoid_shape_builds must be a bool"):
+        planners.controller().plan(
+            _host_metadata(*_CUDNN_BATCH), avoid_shape_builds=value, **_HOST_KW
+        )
+    assert planners.preflights == []
 
 
 def _forbid_ranking(monkeypatch):
@@ -2017,12 +2245,9 @@ def _problems(shape):
     return _problem(*first, width, seed=11), _problem(*second, width, seed=12)
 
 
-def _force_first(monkeypatch, *lead):
-    """Inject the policy's order, as the MLA suite does: the ``lead``
-    candidates first, in that order, then the rest.  Lifetime and numerical
-    tests must not depend on what the measured rule ranks first for a shape
-    (docs/development/backend_notes.md).  Skips where a ``lead`` candidate
-    cannot run."""
+def _runnable(*lead):
+    """The auto candidates of this device; skips where one of ``lead`` is
+    not among them."""
     runnable = _resolve(
         device=torch.device("cuda:0"),
         num_qo_heads=_HQ,
@@ -2036,12 +2261,22 @@ def _force_first(monkeypatch, *lead):
     for name in lead:
         if name not in runnable:
             pytest.skip(f"{name} is not an auto candidate here ({runnable})")
+    return runnable
+
+
+def _force_first(monkeypatch, *lead):
+    """Inject the policy's order, as the MLA suite does: the ``lead``
+    candidates first, in that order, then the rest.  Lifetime and numerical
+    tests must not depend on what the measured rule ranks first for a shape
+    (docs/development/backend_notes.md).  Skips where a ``lead`` candidate
+    cannot run."""
+    runnable = _runnable(*lead)
     order = lead + tuple(b for b in _AUTO_BACKEND_CANDIDATES if b not in lead)
     monkeypatch.setattr(_auto_policy, "ordered_backends", lambda cc, facts: order)
     return runnable
 
 
-def _plan_auto(attn, p, **kwargs):
+def _plan_auto(attn, p, *, avoid_shape_builds=False, **kwargs):
     attn.plan(
         make_metadata(p, **kwargs),
         num_qo_heads=_HQ,
@@ -2052,6 +2287,7 @@ def _plan_auto(attn, p, **kwargs):
         lse_mode="base2",
         backend="auto",
         kv_layout="HND",
+        avoid_shape_builds=avoid_shape_builds,
     )
 
 
@@ -2135,6 +2371,44 @@ def test_auto_matches_the_oracle(shape, graph):
         _plan_auto(attn, p)
         out, lse = attn.run(p["q"], (p["k_cache"], p["v_cache"]))
         _assert_matches_oracle(p, out, lse)
+
+
+@needs_cuda
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_auto_avoiding_shape_builds_matches_the_oracle(shape):
+    """The real rule on an eager instance that avoids per-shape builds, over
+    a plan and two re-plans: the numbers, and that cuDNN is walked last,
+    which is all the argument promises on any device."""
+    p1, p2 = _problems(shape)
+    attn = PagedAttentionFacade()
+    for p in (p1, p2, p1):
+        _plan_auto(attn, p, avoid_shape_builds=True)
+        assert "cudnn" not in attn._impl.selection_order[:-1]
+        out, lse = attn.run(p["q"], (p["k_cache"], p["v_cache"]))
+        _assert_matches_oracle(p, out, lse)
+
+
+@needs_cuda
+def test_auto_avoiding_shape_builds_passes_over_a_leading_cudnn(monkeypatch):
+    """An architecture order that leads with cuDNN (injected below the
+    argument, so the test does not depend on the rule): with the argument an
+    eager plan runs another candidate, and the next plan without it cuDNN."""
+    runnable = _runnable("cudnn")
+    if len(runnable) < 2:
+        pytest.skip("needs a second candidate")
+    order = ("cudnn",) + tuple(b for b in _AUTO_BACKEND_CANDIDATES if b != "cudnn")
+    monkeypatch.setattr(_auto_policy, "_architecture_order", lambda cc, facts: order)
+    p1, p2 = _problems(_SHAPE_OF["cudnn"])
+    attn = PagedAttentionFacade()
+    _plan_auto(attn, p1, avoid_shape_builds=True)
+    assert attn.backend != "cudnn"
+    assert attn._impl.selection_order[-1] == "cudnn"
+    out, lse = attn.run(p1["q"], (p1["k_cache"], p1["v_cache"]))
+    _assert_matches_oracle(p1, out, lse)
+    _plan_auto(attn, p2)
+    assert attn.backend == "cudnn"
+    out, lse = attn.run(p2["q"], (p2["k_cache"], p2["v_cache"]))
+    _assert_matches_oracle(p2, out, lse)
 
 
 @needs_cuda
