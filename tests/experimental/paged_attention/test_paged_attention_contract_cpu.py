@@ -6,13 +6,6 @@ hand-built CPU buffers, and metadata validation goes through the host-mirror
 validators.  This is the "host/static" CI layer of the test-coverage report
 (§5.2): the contract is checked before any kernel exists, so a capability or
 key regression fails on a CPU-only runner.
-
-Known gaps recorded as strict xfails (they flip to XPASS when fixed):
-
-- ledger M2 (WP-A): ``Transaction.__enter__`` does not roll back the copies
-  made before a failing copy in the staging loop.
-- WP-E (mla-alignment F6): the ``Resolution`` key does not carry the device /
-  compute-capability identity it was resolved for.
 """
 
 import dataclasses
@@ -190,9 +183,10 @@ _KEY_DEVICE = ("cc_major", "cc_minor", "device_index")
 
 
 def test_config_key_names_follow_the_key():
-    """A drift message calls each element of the key by the argument the
-    caller passed, in the key's own order (the device binding, its last
-    element, is compared and reported separately)."""
+    """A drift message and explain() call each element of the key by the
+    resolve_paged_attention() argument it came from, in the key's own order
+    (the device binding, its last element, is compared and reported
+    separately)."""
     semantic = [
         p
         for p in inspect.signature(resolve_config_key).parameters
@@ -295,13 +289,21 @@ def test_kv_layout_and_causal_have_no_default(no_probes, name):
 
 
 def test_graph_capacity_fields_are_keyword_only():
-    """The shapes are adjacent ints that validate in any order (a swapped
-    max_q_len / total_q_tokens pair can pass ``__post_init__``), so a
-    positional call is a TypeError instead of a wrongly sized bucket, and the
-    field order is not part of the contract."""
+    """The shapes are adjacent ints and some swaps validate (batch_size with
+    total_q_tokens below), so a positional call is a TypeError instead of a
+    wrongly sized bucket, and the field order is not part of the contract."""
     assert all(f.kw_only for f in dataclasses.fields(GraphCapacity))
     with pytest.raises(TypeError, match="positional"):
         GraphCapacity(2, 8, 4, 64, 16, table_width=4)
+    swapped = GraphCapacity(
+        batch_size=8,
+        total_q_tokens=2,
+        max_q_len=2,
+        max_kv_len=64,
+        page_size=16,
+        table_width=4,
+    )
+    assert (swapped.batch_size, swapped.total_q_tokens) == (8, 2)
     cap = GraphCapacity(
         batch_size=2,
         total_q_tokens=8,
@@ -359,6 +361,13 @@ def test_resolution_key_is_private(no_probes):
     assert res.device_binding == (9, None, None) and res.max_q_len is None
     assert res == _resolve(9) and res != _resolve(10)
     assert res != _resolve(9, max_q_len=4)
+    # a hashable identity without the key: equal Resolutions hash alike
+    assert len({res, _resolve(9), _resolve(10), _resolve(9, max_q_len=4)}) == 3
+    # and a readable one: explain() prints the pinned configuration by name
+    text = res.explain()
+    assert "pinned configuration: num_qo_heads: 8; num_kv_heads: 2; " in text
+    assert 'lse_mode != "none": True' in text and "causal: True" in text
+    assert "max_q_len hint: 4" in _resolve(9, max_q_len=4).explain()
 
 
 def test_resolution_config_carries_device_identity(no_probes):

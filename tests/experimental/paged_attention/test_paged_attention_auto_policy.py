@@ -24,6 +24,7 @@ order, so a re-fit touches the tables alone.
 import dataclasses
 import itertools
 import math
+import re
 
 import pytest
 import torch
@@ -1863,8 +1864,13 @@ def test_one_resolution_serves_plans_of_both_lse_bases(planners):
         attn = planners.controller()
         attn.plan(md, backend=with_lse, **dict(_HOST_KW, lse_mode=mode))
         assert attn.backend == _FA2_ORDER[0]
-    for resolution, mode in ((with_lse, "none"), (without, "base2")):
-        with pytest.raises(ValueError, match="do not match the pinned Resolution"):
+    for resolution, mode, was, has in (
+        (with_lse, "none", True, False),
+        (without, "base2", False, True),
+    ):
+        # the drift is reported by argument name, resolved value first
+        drift = f'lse_mode != "none" was resolved as {was}, this plan has {has}'
+        with pytest.raises(ValueError, match=re.escape(f"Resolution ({drift})")):
             planners.controller().plan(
                 md, backend=resolution, **dict(_HOST_KW, lse_mode=mode)
             )

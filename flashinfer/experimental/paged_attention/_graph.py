@@ -57,14 +57,14 @@ class GraphCapacity:
                             max_kv_len=131072, page_size=16, table_width=8192)
         attn = PagedAttention(workspace, graph_capacity=cap)
 
-    Every field is keyword-only: the shapes are adjacent ints that validate in
-    any order, so a positional call could size a bucket wrongly without an
-    error.
-
     That is the dense ``block_tables`` form; the flat ``kv_page_indices`` form
     passes ``kv_input_form="page_indices"`` and ``flat_capacity=`` instead of
     ``table_width=``.  ``PagedAttention(workspace, use_cuda_graph=True)`` infers the
     capacity from the first plan instead (:meth:`from_metadata`).
+
+    Every field is keyword-only: the shapes are adjacent ints, and a call
+    that swaps two of them (``batch_size`` and ``total_q_tokens``, say) can
+    pass validation and size a bucket wrongly.
 
     Rules every later batch (a re-``plan()``) is checked against:
 

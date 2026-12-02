@@ -233,9 +233,11 @@ def resolve_config_key(
     )
 
 
-# What a drift message calls each element of resolve_config_key(): the name
-# of the argument the caller gave resolve_paged_attention() / plan().  The
-# trailing device binding is compared on its own (_expect_pinned_device).
+# What a drift message and explain() call each element of
+# resolve_config_key(): the resolve_paged_attention() argument it came from
+# (plan() takes page_size and kv_input_form from the metadata and
+# use_custom_mask from its custom_mask tensor).  The trailing device binding
+# is compared on its own (_expect_pinned_device).
 _CONFIG_KEY_NAMES = (
     "num_qo_heads",
     "num_kv_heads",
@@ -263,7 +265,7 @@ def config_key_drift(resolved: Tuple, want: Tuple) -> str:
     if len(resolved) != len(want):
         return "the Resolution was not produced by resolve_paged_attention()"
     return "; ".join(
-        f"{name} was resolved as {r!r}, plan() got {w!r}"
+        f"{name} was resolved as {r!r}, this plan has {w!r}"
         # not strict: the keys carry the device binding after the named part
         for name, r, w in zip(_CONFIG_KEY_NAMES, resolved, want, strict=False)
         if r != w
@@ -310,12 +312,17 @@ class Resolution:
     pinning: plan() verifies its arguments and its device match what was
     resolved and chooses only within ``backends``.
 
-    A Resolution comes from ``resolve_paged_attention()`` only.  What it pins
-    is an opaque key: read the candidate set from ``backends`` / ``excluded``,
-    the shape hint from ``max_q_len`` and the device from ``device_binding``;
-    Resolutions resolved with the same arguments on the same device compare
-    equal with ``==``.  The key's layout is not part of the contract (it
-    grows with every axis a later release pins).
+    Obtain a Resolution from ``resolve_paged_attention()``; its constructor
+    is not part of the contract.  What it pins is an opaque key: read the
+    candidate set from ``backends`` / ``excluded``, the shape hint from
+    ``max_q_len`` and the device from ``device_binding``, and print the
+    pinned configuration with ``explain()``.  ``==`` compares the key, the
+    candidate set with its exclusions and the selection policy, so
+    Resolutions resolved with the same arguments on the same device are
+    equal and an ``auto`` and an ``autotune`` one are not.  A Resolution is
+    hashable (the exclusion reasons do not enter the hash).  The key's
+    layout is not part of the contract (it grows with every axis a later
+    release pins).
 
     ``autotune`` (``resolve_paged_attention(backend="autotune")``) makes the
     plan-time choice a measured one: plan() prepares every member that accepts
@@ -323,7 +330,8 @@ class Resolution:
     """
 
     backends: Tuple[str, ...]
-    excluded: Dict[str, str] = field(default_factory=dict)
+    # not hashed: a dict; equal Resolutions still hash alike
+    excluded: Dict[str, str] = field(default_factory=dict, hash=False)
     kv_layout: str = "HND"
     # the resolve-time key (resolve_config_key) plan() compares against to
     # detect drift; its last element is the device binding (cc_major,
@@ -388,6 +396,13 @@ class Resolution:
         )
         for name, reason in self.excluded.items():
             lines.append(f"excluded {name}: {reason}")
+        if self._config:
+            # the hint is printed above and the device binding first
+            pinned = zip(_CONFIG_KEY_NAMES[:-1], self._config, strict=False)
+            lines.append(
+                "pinned configuration: "
+                + "; ".join(f"{name}: {value!r}" for name, value in pinned)
+            )
         return "\n".join(lines)
 
 

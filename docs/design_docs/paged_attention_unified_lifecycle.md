@@ -212,8 +212,27 @@ hold fewer query tokens than requests, because `q_len == 0` rows are legal);
 dense form requires `table_width` with
 `table_width == ceil(max_kv_len / page_size)` and derives
 `flat_capacity = batch_size * table_width`; flat form requires
-`flat_capacity >= max(batch_size, ceil(max_kv_len / page_size))` and forbids
-`table_width`.
+`flat_capacity >= ceil(max_kv_len / page_size)` (one request of `max_kv_len`
+must fit; padding rows own no page) and forbids `table_width`. Every field is
+keyword-only.
+
+### `Resolution`
+
+```python
+resolution.backends        # Tuple[str, ...]: the candidate set, resolve-time order
+resolution.excluded        # Dict[str, str]: backend -> why it cannot run this
+resolution.kv_layout       # "HND" or "NHD"
+resolution.autotune        # bool: the choice within backends is measured
+resolution.chosen          # backends[0]
+resolution.max_q_len       # the shape hint, or None
+resolution.device_binding  # (cc_major, cc_minor, device_index)
+resolution.explain()       # text: device, hint, policy, candidates, exclusions
+                           # and the pinned configuration by argument name
+```
+
+Returned by `resolve_paged_attention()` and passed to `plan(backend=...)`.
+Frozen, comparable with `==` and hashable. The key it pins is private (see
+"Backend selection"); its constructor is not part of the contract.
 
 ## Public usage
 
@@ -580,9 +599,10 @@ three feature flags, the two split-KV controls and the `max_q_len` hint, and
 as its last element the device binding `(cc_major, cc_minor, device_index)`.
 The key is opaque to callers (its layout grows with every pinned axis): the
 hint and the binding are read through `Resolution.max_q_len` and
-`Resolution.device_binding`, two Resolutions are compared with `==`, and a
-`plan()` whose arguments differ from the key names the differing arguments
-in its `ValueError` (`config_key_drift`).
+`Resolution.device_binding`, `explain()` prints the pinned configuration by
+argument name, two Resolutions are compared with `==`, and a `plan()` that
+differs from the key names the differing `resolve_paged_attention()`
+arguments in its `ValueError` (`config_key_drift`).
 
 `HEURISTIC_ORDER` (`_selection.py`):
 
@@ -998,7 +1018,8 @@ plan. Afterwards it prints the chosen backend, the candidates that plan could
 choose from in the order it walked them, the plan-time trace (one line per
 candidate tried: `name [preflight]: accepted` or the decline reason) and the
 `Resolution.explain()` text (the device the resolution answers for, the
-candidates in resolve-time order, and each exclusion reason). The trace and the order are also available as
+candidates in resolve-time order, each exclusion reason, and the pinned
+configuration by argument name). The trace and the order are also available as
 `PagedAttentionController.selection_trace` and `.selection_order`.
 
 The walked order is the auto policy's order for an eager plan and for a
