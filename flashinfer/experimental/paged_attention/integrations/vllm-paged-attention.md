@@ -153,10 +153,12 @@ replace the buffer after `__init__` (the shared workspace: last row of section 4
 +            elif isinstance(attn_metadata.prefill, UnifiedPrefill):
 +                prefill_query = canonicalize_singleton_dim_strides(
 +                    prefill_query.contiguous())                 # as :2874-2875
++                quantized_kv = is_quantized_kv_cache(self.kv_cache_dtype)
 +                attn_metadata.prefill.attn.run(
 +                    prefill_query, kv_cache_tuple,      # the K / V views of :2709
 +                    out=output[num_decode_tokens:], sm_scale=self.scale,   # scale: per layer
-+                    k_scale=layer._k_scale_float, v_scale=layer._v_scale_float,  # 1.0 unquantized
++                    k_scale=layer._k_scale_float if quantized_kv else None,   # as :2582-2591
++                    v_scale=layer._v_scale_float if quantized_kv else None,   # None: no scaling
 +                    sinks=self.sinks)                   # fp32 (num_heads,) or None
 +            elif not prefill_use_trtllm:   # native :2809-2867, then TRTLLM :2868-3014, stay
 ```
@@ -165,6 +167,7 @@ replace the buffer after `__init__` (the shared workspace: last row of section 4
 | --- | --- |
 | `q`: a unit inner stride, token-major storage, 16-byte aligned strides and data pointer (`PA/_controller.py:930-968`) | The `.contiguous()` copy is kept from the TRTLLM path and is not an API requirement: the native path passes the query without it (`:2843-2862`); whether vLLM's query is ever non-contiguous there was not verified. `canonicalize_singleton_dim_strides` stays |
 | K and V: a unit inner stride and, on fa3 / trtllm-gen, equal strides | the two halves of vLLM's fused pool have them. For an fp8 cache the view of `:2654-2661` carries the planned KV dtype and fa2 dequantizes in the kernel |
+| `k_scale` / `v_scale` are applied whatever the cache dtype: dequantization scales for an fp8 cache, plain factors on K and V for an fp16 / bf16 one (`flashinfer/_paged_attention.py:734-743`) | The engine gates them on a quantized cache, which is the TRTLLM path's rule (`:2582-2591`); the native path passes the layer scales always (`:2849-2850`, `:2858-2859`). The two rules agree while an unquantized cache has unit scales: the default (`vllm/model_executor/layers/attention/attention.py:177-178`), which the base scheme replaces for a quantized cache only (`vllm/model_executor/layers/quantization/kv_cache.py:106-110`). They differ for a layer that carries other values over an unquantized cache, as the mock layer of `tests/v1/attention/test_trtllm_attention_integration.py:51-55` does (3.0 / 4.0): ungated, `run()` scales the bf16 cache by them and the TRTLLM path does not |
 | arguments that differ per layer are `run()` arguments | `plan_axes` replaces the asserts on wrapper privates (`:2813-2818`); `sm_scale` is passed per call |
 
 ## 4. CUDA graphs
