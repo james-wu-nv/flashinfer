@@ -573,10 +573,16 @@ capability table (`rejection_reason`) and, if admitted, the environment probe
 - `cake`: exact compute capability `(10, 0)` or `(10, 3)` when a device is
   known.
 
-The result is a frozen `Resolution(backends, excluded, kv_layout, config)`.
-`config` is `resolve_config_key(...)`: the semantic arguments including the
+The result is a frozen `Resolution` with the public fields `backends`,
+`excluded`, `kv_layout` and `autotune`. What it pins is the private key
+`_config` = `resolve_config_key(...)`: the semantic arguments including the
 three feature flags, the two split-KV controls and the `max_q_len` hint, and
 as its last element the device binding `(cc_major, cc_minor, device_index)`.
+The key is opaque to callers (its layout grows with every pinned axis): the
+hint and the binding are read through `Resolution.max_q_len` and
+`Resolution.device_binding`, two Resolutions are compared with `==`, and a
+`plan()` whose arguments differ from the key names the differing arguments
+in its `ValueError` (`config_key_drift`).
 
 `HEURISTIC_ORDER` (`_selection.py`):
 
@@ -941,7 +947,7 @@ workload, the selection lasts until the next plan, and a workload that was
 never tuned is an error outside `flashinfer.autotune(True)`.
 `resolve_paged_attention(backend="autotune")` returns the `auto` set with
 `Resolution.autotune=True`; the flag is a selection policy, not
-configuration, so it is not part of `config`.
+configuration, so it is not part of the key.
 
 In `plan()`, with more than one candidate and no frozen backend, the walk
 does not stop at the first acceptance: every candidate that accepts the batch

@@ -66,7 +66,7 @@ def test_autotune_resolves_the_auto_set_and_says_so():
     assert tuned.autotune and not auto.autotune
     assert tuned.backends == auto.backends and tuned.excluded == auto.excluded
     # a policy, not configuration: the drift key is the same
-    assert tuned.config == auto.config
+    assert tuned._config == auto._config
     assert "selection: autotune" in tuned.explain()
     assert "selection: auto (policy order)" in auto.explain()
     with pytest.raises(ValueError, match="'auto' or 'autotune'"):

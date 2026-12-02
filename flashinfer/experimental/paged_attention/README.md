@@ -396,8 +396,9 @@ hint `<= 16` lists `fa2, trtllm-gen, cudnn` and a larger hint, or none,
 not decide the backend of a plan: `plan()` ranks the candidates from the
 batch itself, so a hinted and an unhinted Resolution plan the same batch on
 the same backend. It never changes the candidate set or the exclusions. It is
-pinned in the Resolution (`explain()` prints it; Resolutions of one model
-configuration with different hints have different `config` keys).
+pinned in the Resolution (`explain()` prints it and `Resolution.max_q_len`
+returns it; Resolutions of one model configuration with different hints
+compare unequal).
 
 ### Measured selection: `backend="autotune"`
 

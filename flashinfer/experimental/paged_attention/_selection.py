@@ -229,7 +229,7 @@ def resolve_paged_attention(
 
     ``max_q_len`` is an optional shape hint: the batches planned with this
     Resolution have at most this many query tokens per request.  It is pinned
-    in ``config``, so plan() rejects a batch above it, and it orders
+    in the Resolution, so plan() rejects a batch above it, and it orders
     ``backends`` (``HEURISTIC_ORDER`` bucket) — what ``chosen`` and
     ``explain()`` report before a batch exists.  It never changes the
     candidate set, and it does not decide what plan() tries first: with a
@@ -317,7 +317,7 @@ def resolve_paged_attention(
         backends=tuple(candidates),
         excluded=excluded,
         kv_layout=kv_layout,
-        config=resolve_config_key(
+        _config=resolve_config_key(
             num_qo_heads,
             num_kv_heads,
             head_dim_qk,

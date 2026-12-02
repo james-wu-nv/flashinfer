@@ -251,9 +251,9 @@ def resolve_paged_attention(
       hints ``<= 16`` list fa2 first, where the paged context kernel behind
       trtllm-gen is 1.0-9.5x slower on B200).  It never changes the
       candidate set.  Nothing is timed.
-      The hint is pinned in the Resolution (``explain()`` shows it, and two
-      Resolutions of one model configuration with different hints have
-      different ``config`` keys).
+      The hint is pinned in the Resolution (``explain()`` and
+      ``Resolution.max_q_len`` show it, and two Resolutions of one model
+      configuration with different hints compare unequal).
     - ``backend``: ``"auto"`` resolves the auto candidates (fa2, fa3,
       trtllm-gen, cuDNN) that can run the configuration; a name resolves
       that backend alone.  ``cake`` is never an auto candidate: name it.

@@ -11,7 +11,7 @@ Known gaps recorded as strict xfails (they flip to XPASS when fixed):
 
 - ledger M2 (WP-A): ``Transaction.__enter__`` does not roll back the copies
   made before a failing copy in the staging loop.
-- WP-E (mla-alignment F6): ``Resolution.config`` does not carry the device /
+- WP-E (mla-alignment F6): the ``Resolution`` key does not carry the device /
   compute-capability identity it was resolved for.
 """
 
@@ -46,10 +46,12 @@ from flashinfer.experimental.paged_attention._backends import (
     _BackendPlanUnsupportedError,
 )
 from flashinfer.experimental.paged_attention._contracts import (
+    _CONFIG_KEY_NAMES,
     LSE_MODES,
     _expect_lse_mode,
     _expect_page_size,
     _expect_window_left,
+    config_key_drift,
     resolve_config_key,
 )
 from flashinfer.experimental.paged_attention._controller import (
@@ -146,8 +148,9 @@ KEY_DRIFT = dict(
 
 
 def test_resolve_config_key_layout_is_pinned():
-    """plan() compares this tuple against Resolution.config.  A layout change
-    must be deliberate: update this pin together with the drift test below."""
+    """plan() compares this tuple against the Resolution's private key.  A
+    layout change must be deliberate: update this pin together with the drift
+    tests below.  Callers never see the layout (the key is opaque)."""
     assert resolve_config_key(**KEY_KW) == (
         8,
         2,
@@ -177,6 +180,38 @@ def test_resolve_config_key_detects_single_field_drift(field):
     drifted = resolve_config_key(**{**KEY_KW, field: KEY_DRIFT[field]})
     assert drifted != base, field
     assert resolve_config_key(**KEY_KW) == base  # deterministic
+
+
+def _key_name(field):
+    return 'lse_mode != "none"' if field == "need_lse" else field
+
+
+_KEY_DEVICE = ("cc_major", "cc_minor", "device_index")
+
+
+def test_config_key_names_follow_the_key():
+    """A drift message calls each element of the key by the argument the
+    caller passed, in the key's own order (the device binding, its last
+    element, is compared and reported separately)."""
+    semantic = [
+        p
+        for p in inspect.signature(resolve_config_key).parameters
+        if p not in _KEY_DEVICE
+    ]
+    assert list(_CONFIG_KEY_NAMES) == [_key_name(p) for p in semantic]
+    assert len(resolve_config_key(**KEY_KW)) == len(_CONFIG_KEY_NAMES) + 1
+
+
+@pytest.mark.parametrize("field", sorted(set(KEY_KW) - set(_KEY_DEVICE)))
+def test_config_key_drift_names_the_argument(field):
+    base = resolve_config_key(**KEY_KW)
+    drifted = resolve_config_key(**{**KEY_KW, field: KEY_DRIFT[field]})
+    text = config_key_drift(base, drifted)
+    assert text.startswith(f"{_key_name(field)} was resolved as "), text
+    assert ";" not in text  # exactly the one argument that changed
+    assert config_key_drift(base, base) == ""
+    # a hand-built Resolution (no key) is reported as such, not as an empty diff
+    assert "not produced by resolve_paged_attention" in config_key_drift((), base)
 
 
 def test_every_semantic_plan_kwarg_is_part_of_the_key():
@@ -280,7 +315,7 @@ def test_graph_capacity_fields_are_keyword_only():
 
 def test_resolution_is_frozen_and_config_matches_key(no_probes):
     res = _resolve(9)
-    assert res.config == resolve_config_key(
+    assert res._config == resolve_config_key(
         8,
         2,
         128,
@@ -313,8 +348,21 @@ def test_resolution_is_frozen_and_config_matches_key(no_probes):
     assert all(name in text for name in res.excluded)
 
 
+def test_resolution_key_is_private(no_probes):
+    """The key's layout grows with every pinned axis, so it is not a public
+    attribute: a caller reads the candidate set, the hint and the device
+    through the named members and compares Resolutions with ``==``."""
+    res = _resolve(9)
+    assert not hasattr(res, "config")
+    with pytest.raises(TypeError, match="config"):
+        type(res)(backends=res.backends, config=res._config)
+    assert res.device_binding == (9, None, None) and res.max_q_len is None
+    assert res == _resolve(9) and res != _resolve(10)
+    assert res != _resolve(9, max_q_len=4)
+
+
 def test_resolution_config_carries_device_identity(no_probes):
-    assert _resolve(9).config != _resolve(10).config
+    assert _resolve(9)._config != _resolve(10)._config
 
 
 def test_resolution_pins_whether_an_lse_is_requested_not_its_base(no_probes):
@@ -324,7 +372,7 @@ def test_resolution_pins_whether_an_lse_is_requested_not_its_base(no_probes):
     base2, basee, none = (
         _resolve(10, lse_mode=mode) for mode in ("base2", "basee", "none")
     )
-    assert base2.config == basee.config != none.config
+    assert base2._config == basee._config != none._config
     assert base2.backends == basee.backends
 
 
@@ -648,8 +696,8 @@ def test_split_kv_control_resolves_to_fa2_alone(no_probes, cc_major, control):
     for name in plain.backends:
         if name != "fa2":
             assert "split-KV control" in res.excluded[name], (name, res.excluded)
-    assert res.config != plain.config
-    assert res.config[-4:-2] == (
+    assert res._config != plain._config
+    assert res._config[-4:-2] == (
         control.get("fixed_split_size"),
         control.get("disable_split_kv", False),
     )
@@ -742,10 +790,10 @@ def test_max_q_len_hint_selects_the_bucket_order(no_probes, cc_major):
     assert small.excluded == plain.excluded
     # pinned: distinct keys per hint, everything but the hint slot identical
     assert small.max_q_len == 1 and edge.max_q_len == bound and plain.max_q_len is None
-    assert small.config != plain.config and small.config != edge.config
-    assert small.config[:-2] == plain.config[:-2]
-    assert small.config[-1] == plain.config[-1]
-    assert small.config[-2] == 1
+    assert small._config != plain._config and small._config != edge._config
+    assert small._config[:-2] == plain._config[:-2]
+    assert small._config[-1] == plain._config[-1]
+    assert small._config[-2] == 1
     # explain() shows the hint
     assert (
         "max_q_len hint: 1 (order for batches with at most 1 query" in small.explain()
@@ -770,7 +818,7 @@ def test_max_q_len_hint_is_validated(no_probes, bad):
 def test_max_q_len_hint_with_an_explicit_backend_is_pinned_only(no_probes):
     res = _resolve(10, backend="cudnn", max_q_len=2)
     assert res.backends == ("cudnn",)
-    assert res.max_q_len == 2 and res.config[-2] == 2
+    assert res.max_q_len == 2 and res._config[-2] == 2
 
 
 # ---------------------------------------------------------------------------

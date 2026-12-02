@@ -55,6 +55,7 @@ from ._contracts import (
     _expect_split_kv_control,
     _expect_window_left,
     _normalize_logits_soft_cap,
+    config_key_drift,
     resolve_config_key,
 )
 from ._graph import GraphBuffers, GraphCapacity, Transaction
@@ -434,12 +435,12 @@ class PagedAttentionController:
                 backend.max_q_len,  # the hint is the Resolution's own; checked per batch below
                 *self._device_binding(),
             )
-            _expect(
-                backend.config[:-1] == want[:-1],
-                "plan() arguments do not match the pinned Resolution "
-                f"(resolved {backend.config[:-1]}, got {want[:-1]}) — re-run "
-                "resolve_paged_attention() with the new configuration",
-            )
+            if backend._config[:-1] != want[:-1]:
+                raise ValueError(
+                    "plan() arguments do not match the pinned Resolution "
+                    f"({config_key_drift(backend._config, want)}) — re-run "
+                    "resolve_paged_attention() with the new configuration"
+                )
             _expect_pinned_device(backend.device_binding, want[-1])
             resolution = backend
         else:
@@ -691,7 +692,7 @@ class PagedAttentionController:
             )
             workspace = self._workspace
             workload = autotune_workload(
-                config=resolution.config[:-2] + (resolution.device_binding[:2],),
+                config=resolution._config[:-2] + (resolution.device_binding[:2],),
                 facts=facts,
                 digest=metadata_digest(
                     (

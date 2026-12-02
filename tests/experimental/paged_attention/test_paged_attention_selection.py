@@ -154,7 +154,7 @@ def test_plan_rejects_a_resolution_pinned_elsewhere():
             backends=res.backends,
             excluded=res.excluded,
             kv_layout=res.kv_layout,
-            config=res.config[:-1] + (binding,),
+            _config=res._config[:-1] + (binding,),
         )
 
     with pytest.raises(ValueError, match=f"cuda:{index + 1}"):
@@ -168,8 +168,11 @@ def test_plan_rejects_a_resolution_pinned_elsewhere():
     assert attn.backend in res.backends
     # and the exact binding of course
     attn.plan(md, backend=res, **plan_kw)
-    # semantic drift is still reported as such (not as a device problem)
-    with pytest.raises(ValueError, match="pinned Resolution"):
+    # semantic drift is still reported as such (not as a device problem),
+    # naming the argument that changed
+    with pytest.raises(
+        ValueError, match="pinned Resolution .num_kv_heads was resolved as"
+    ):
         attn.plan(md, backend=res, **dict(plan_kw, num_kv_heads=p["num_qo_heads"]))
 
 
@@ -361,18 +364,18 @@ def test_features_exclude_backends_with_reasons():
     assert res.excluded["cudnn"] == "logits soft cap not supported"
     assert res.excluded["trtllm-gen"] == "logits soft cap not supported"
     assert "fa2" in res.backends
-    assert res.config[-7:-4] == (30.0, False, False)
+    assert res._config[-7:-4] == (30.0, False, False)
 
     res = resolve_paged_attention(cc_major=9, use_custom_mask=True, **_CFG)
     assert res.excluded["fa3"] == "custom attention mask not supported"
     assert res.excluded["cudnn"] == "custom attention mask not supported"
     assert res.backends == ("fa2",)
-    assert res.config[-7:-4] == (None, True, False)
+    assert res._config[-7:-4] == (None, True, False)
 
     res = resolve_paged_attention(cc_major=10, use_sinks=True, **_CFG)
     assert res.excluded["cudnn"] == "attention sinks not supported"
     assert set(res.backends) == {"trtllm-gen", "fa2"}
-    assert res.config[-7:-4] == (None, False, True)
+    assert res._config[-7:-4] == (None, False, True)
 
     # a configuration only cuDNN could run + a feature cuDNN lacks: loud
     with pytest.raises(ValueError, match="cudnn: logits soft cap not supported"):
@@ -386,7 +389,7 @@ def test_features_exclude_backends_with_reasons():
 def test_logits_soft_cap_is_normalized_and_validated():
     off = resolve_paged_attention(cc_major=10, logits_soft_cap=0.0, **_CFG)
     plain = resolve_paged_attention(cc_major=10, **_CFG)
-    assert off.config == plain.config  # 0 means off, like the legacy wrappers
+    assert off._config == plain._config  # 0 means off, like the legacy wrappers
     assert "cudnn" in off.backends
     for bad in (-1.0, float("nan"), float("inf"), "30"):
         with pytest.raises(ValueError, match="logits_soft_cap"):
@@ -453,7 +456,7 @@ def test_max_q_len_hint_changes_the_order_on_this_device():
         assert small.chosen == "fa2"
         assert small.backends != plain.backends
     assert small.max_q_len == 1 and plain.max_q_len is None
-    assert small.config != plain.config and small.config[:-2] == plain.config[:-2]
+    assert small._config != plain._config and small._config[:-2] == plain._config[:-2]
     assert small.device_binding == plain.device_binding
     assert (
         "max_q_len hint: 1 (order for batches with at most 1 query" in small.explain()
@@ -549,8 +552,10 @@ def test_max_q_len_hint_is_keyed_and_validated_without_a_gpu():
     plain = resolve_paged_attention(cc_major=10, **_CFG)
     one = resolve_paged_attention(cc_major=10, max_q_len=1, **_CFG)
     big = resolve_paged_attention(cc_major=10, max_q_len=4096, **_CFG)
-    assert plain.config[-2] is None and one.config[-2] == 1 and big.config[-2] == 4096
-    assert len({plain.config, one.config, big.config}) == 3
+    assert (
+        plain._config[-2] is None and one._config[-2] == 1 and big._config[-2] == 4096
+    )
+    assert len({plain._config, one._config, big._config}) == 3
     assert one.backends[0] == "fa2" and plain.chosen == big.chosen == "trtllm-gen"
     assert set(one.backends) == set(plain.backends) == set(big.backends)
     for bad in (0, -3, 2.0, False, "8"):

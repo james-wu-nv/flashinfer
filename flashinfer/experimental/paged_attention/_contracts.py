@@ -233,6 +233,43 @@ def resolve_config_key(
     )
 
 
+# What a drift message calls each element of resolve_config_key(): the name
+# of the argument the caller gave resolve_paged_attention() / plan().  The
+# trailing device binding is compared on its own (_expect_pinned_device).
+_CONFIG_KEY_NAMES = (
+    "num_qo_heads",
+    "num_kv_heads",
+    "head_dim_qk",
+    "head_dim_vo",
+    "q_data_type",
+    "kv_data_type",
+    "page_size",
+    "kv_layout",
+    "causal",
+    'lse_mode != "none"',
+    "window_left",
+    "kv_input_form",
+    "logits_soft_cap",
+    "use_custom_mask",
+    "use_sinks",
+    "fixed_split_size",
+    "disable_split_kv",
+    "max_q_len",
+)
+
+
+def config_key_drift(resolved: Tuple, want: Tuple) -> str:
+    """Name the elements in which two config keys differ (device aside)."""
+    if len(resolved) != len(want):
+        return "the Resolution was not produced by resolve_paged_attention()"
+    return "; ".join(
+        f"{name} was resolved as {r!r}, plan() got {w!r}"
+        # not strict: the keys carry the device binding after the named part
+        for name, r, w in zip(_CONFIG_KEY_NAMES, resolved, want, strict=False)
+        if r != w
+    )
+
+
 def _expect_pinned_device(resolved: Tuple, want: Tuple) -> None:
     """Reject a Resolution whose device binding does not cover ``want``.
 
@@ -270,8 +307,15 @@ class Resolution:
     specific batch at plan time with a typed unsupported signal, in which case
     plan() continues to the next member (see ``PagedAttentionController``).
     Pass the whole Resolution to ``plan(backend=...)`` to enforce the
-    pinning: plan() verifies its arguments and its device match ``config``
-    and chooses only within ``backends``.
+    pinning: plan() verifies its arguments and its device match what was
+    resolved and chooses only within ``backends``.
+
+    A Resolution comes from ``resolve_paged_attention()`` only.  What it pins
+    is an opaque key: read the candidate set from ``backends`` / ``excluded``,
+    the shape hint from ``max_q_len`` and the device from ``device_binding``;
+    Resolutions resolved with the same arguments on the same device compare
+    equal with ``==``.  The key's layout is not part of the contract (it
+    grows with every axis a later release pins).
 
     ``autotune`` (``resolve_paged_attention(backend="autotune")``) makes the
     plan-time choice a measured one: plan() prepares every member that accepts
@@ -281,11 +325,12 @@ class Resolution:
     backends: Tuple[str, ...]
     excluded: Dict[str, str] = field(default_factory=dict)
     kv_layout: str = "HND"
-    # the resolve-time observational config, used by plan() to detect drift;
-    # its last element is the device binding (cc_major, cc_minor, device_index)
-    config: Tuple = ()
+    # the resolve-time key (resolve_config_key) plan() compares against to
+    # detect drift; its last element is the device binding (cc_major,
+    # cc_minor, device_index).  Private: the layout is not API.
+    _config: Tuple = ()
     # the selection policy within ``backends``: the auto policy (False) or a
-    # measurement (True); a policy, not configuration, so not part of ``config``
+    # measurement (True); a policy, not configuration, so not part of the key
     autotune: bool = False
 
     @property
@@ -295,7 +340,7 @@ class Resolution:
     @property
     def device_binding(self) -> Tuple:
         """``(cc_major, cc_minor, device_index)`` this Resolution answers for."""
-        return self.config[-1] if self.config else (None, None, None)
+        return self._config[-1] if self._config else (None, None, None)
 
     @property
     def max_q_len(self) -> Optional[int]:
@@ -306,7 +351,7 @@ class Resolution:
         a batch (in CUDA-graph mode: a capacity) whose ``max_q_len`` exceeds
         it.  plan() itself ranks the candidates from the batch, not the hint.
         """
-        return self.config[-2] if len(self.config) >= 2 else None
+        return self._config[-2] if len(self._config) >= 2 else None
 
     def explain(self) -> str:
         cc_major, cc_minor, index = self.device_binding
