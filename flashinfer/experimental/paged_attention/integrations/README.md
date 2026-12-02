@@ -13,7 +13,7 @@ FlashInfer 0.7.4, so every sketch keeps the legacy path beside the new branch. C
 - **Not run in an engine.** Neither sketch has been run against the live engine: no vLLM or SGLang code was executed,
   no engine test exercises them, and no number in the notes was measured inside an engine.
 - **Engine commits read.** vLLM `6311f4474f` and SGLang `144bcf56cf` (commit date of both: 2026-11-27); library
-  `d1836d7e0`, equal in package and tests to the PR head `954d3a1f5`. Only a sample of the notes' engine anchors was
+  `505c279bf`, equal in package and tests to the PR head `2a19dd31c`. Only a sample of the notes' engine anchors was
   re-opened for this index.
 - **Machine-checked instead:** the library half, by the tests below. They build synthetic tensors in the engines'
   shapes, import no engine code, and the numerical ones compare with an independent fp32 oracle
@@ -76,19 +76,19 @@ Library-side, closed (each item re-checked against the code at `980715cb7`):
   checkout the trtllm-gen launcher and the legacy context function reject it too (`flashinfer/prefill.py:9498`,
   `csrc/trtllm_fmha_kernel_launcher.cu:129`): the SM100-only wrong result this list used to describe is not reachable.
 - **Tensor ABI.** `run()` rejects, for every backend, a `q` that is not dense along `head_dim`, token-major and 16-byte
-  aligned, and a K / V pool that is not dense along `head_dim` (`PA/_controller.py:888-967`); within that rule every
+  aligned, and a K / V pool that is not dense along `head_dim` (`PA/_controller.py:889-968`); within that rule every
   backend, cuDNN included, reads strided views such as a fused-QKV head slice. fa3, trtllm-gen and cake also need K and
   V to share strides. Head dims (192, 128) are declared for cuDNN only (`PA/_backends/_capabilities.py`).
 - **Page table.** trtllm-gen declines a non-contiguous table in its preflight, so `auto` moves on and a named backend
   raises (`PA/_backends/trtllm_gen_backend.py:88-104`). An eager cuDNN plan binds a table of its own built from each
   request's pages; a CUDA-graph plan binds the reserved table with the caller's columns, whose pages must then hold
-  finite values. A dense graph capacity requires `table_width == ceil(max_kv_len / page_size)` (`PA/_graph.py:117-138`).
+  finite values. A dense graph capacity requires `table_width == ceil(max_kv_len / page_size)` (`PA/_graph.py:121-142`).
 - **cuDNN graph cache.** The key holds the page table's shape and strides (`_prefill_descriptor_key`,
   `flashinfer/cudnn/prefill.py:345-417`). That file equals upstream `main` (`a0b040ea9`) here, so the fix is no longer
   a change of this branch, which keeps regression tests for it (`tests/attention/test_cudnn_graph_cache_key.py`).
 - **Graph lifecycle.** The first successful graph-mode `plan()` freezes the backend and every semantic argument,
   staging into the reserved storage is transactional, and an inferred capacity is published only with a successful
-  plan (`PA/_controller.py:709-733`, `PA/_graph.py:369-412`). A graph instance is re-planned by calling `plan()` again
+  plan (`PA/_controller.py:710-734`, `PA/_graph.py:373-416`). A graph instance is re-planned by calling `plan()` again
   with the same arguments: the class has no other re-plan method.
 - **Rows and plan cost.** `kv_len == 0` is a legal padding row (vLLM's graph padding) and so is `q_len == 0`; SGLang's
   fill value 1 is an ordinary live row. With both host mirrors, metadata construction and `plan()` read nothing back
@@ -99,7 +99,7 @@ Library-side, closed (each item re-checked against the code at `980715cb7`):
 Library-side, open (details in the notes; the missing axes are the "reason" column above):
 
 - **Stream rule.** A graph instance's re-plans must run on the stream of its first graph-mode plan
-  (`PA/_controller.py:500-507`), and `plan()` raises while the current stream is capturing, as does `run()` of an
+  (`PA/_controller.py:501-508`), and `plan()` raises while the current stream is capturing, as does `run()` of an
   instance that is not in graph mode. On the paths the notes traced, both engines capture on a stream of their own and
   serve on another: this blocks vLLM's FULL-graph prefill and forces SGLang to issue a bucket's first plan on the
   stream its re-plans and replays use.
