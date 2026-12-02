@@ -259,6 +259,25 @@ def test_kv_layout_and_causal_have_no_default(no_probes, name):
             resolve(cc_major=10, **{k: v for k, v in _BASE.items() if k != name})
 
 
+def test_graph_capacity_fields_are_keyword_only():
+    """The shapes are adjacent ints that validate in any order (a swapped
+    max_q_len / total_q_tokens pair can pass ``__post_init__``), so a
+    positional call is a TypeError instead of a wrongly sized bucket, and the
+    field order is not part of the contract."""
+    assert all(f.kw_only for f in dataclasses.fields(GraphCapacity))
+    with pytest.raises(TypeError, match="positional"):
+        GraphCapacity(2, 8, 4, 64, 16, table_width=4)
+    cap = GraphCapacity(
+        batch_size=2,
+        total_q_tokens=8,
+        max_q_len=4,
+        max_kv_len=64,
+        page_size=16,
+        table_width=4,
+    )
+    assert dataclasses.replace(cap, max_q_len=2).max_q_len == 2
+
+
 def test_resolution_is_frozen_and_config_matches_key(no_probes):
     res = _resolve(9)
     assert res.config == resolve_config_key(

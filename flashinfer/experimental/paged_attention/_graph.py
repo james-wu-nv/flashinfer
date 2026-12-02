@@ -45,7 +45,7 @@ def _expect_positive_int(name: str, value) -> None:
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class GraphCapacity:
     """The capture shapes of one CUDA-graph bucket.
 
@@ -56,6 +56,10 @@ class GraphCapacity:
         cap = GraphCapacity(batch_size=256, total_q_tokens=1024, max_q_len=4,
                             max_kv_len=131072, page_size=16, table_width=8192)
         attn = PagedAttention(workspace, graph_capacity=cap)
+
+    Every field is keyword-only: the shapes are adjacent ints that validate in
+    any order, so a positional call could size a bucket wrongly without an
+    error.
 
     That is the dense ``block_tables`` form; the flat ``kv_page_indices`` form
     passes ``kv_input_form="page_indices"`` and ``flat_capacity=`` instead of

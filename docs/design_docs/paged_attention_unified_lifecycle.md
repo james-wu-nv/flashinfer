@@ -201,7 +201,7 @@ PagedAttention.workspace_requirements(capacity, *, device=None, ...) -> int
 ### `GraphCapacity`
 
 ```python
-GraphCapacity(batch_size, total_q_tokens, max_q_len, max_kv_len, page_size,
+GraphCapacity(*, batch_size, total_q_tokens, max_q_len, max_kv_len, page_size,
               kv_input_form="block_tables", table_width=None, flat_capacity=None)
 GraphCapacity.from_metadata(metadata)
 ```
