@@ -484,14 +484,22 @@ width; upper bounds for `total_q_tokens`, `max_q_len`, `max_kv_len` and the
 flat page-id length. Then the candidates are ranked, on the capacity's bounds
 and the first batch's host lengths (see "Level 2: the auto policy"), and
 walked, and the controller builds the frozen contract of the chosen plan:
-the backend name, whether a dense table is present, and every `PlanMetadata`
-field that is not a per-batch value
+the backend name, whether a dense table is present, whether the plan carries
+a custom mask, and every `PlanMetadata` field that is not a per-batch value
 (`_PER_BATCH_FIELDS` = `qo_indptr`, `kv_seq_lens`, `block_tables`,
 `custom_mask`, `qo_indptr_cpu`, `kv_seq_lens_cpu`, `batch_size`, `max_q_len`,
 `max_kv_len`). The set is computed from `dataclasses.fields(PlanMetadata)`,
 so a semantic keyword added later is frozen automatically. A later graph-mode
 `plan()` whose contract differs raises `ValueError` naming the field, before
-the transaction is entered; the fix is a new instance and a recapture.
+the transaction is entered; the fix is a new instance and a recapture. Of a
+custom mask the values are per batch and the presence is frozen (the error
+names `custom_mask`; the contract key is `use_custom_mask`): the captured
+graph keeps launching the fa wrapper it was captured with, the one with
+reserved mask storage, which launches `MaskMode.CUSTOM` on whatever the
+storage holds, or the one without, so a plan of the other kind would plan a
+wrapper the graph never launches. A masked instance runs a batch that needs
+no masking with an all-True mask of the batch's size (the envelope still
+applies).
 
 **Capacity substitution.** In graph mode backends are planned with the
 capacity's `max_q_len` and `max_kv_len`, not the batch's own, and the dense
@@ -512,11 +520,15 @@ failure there also restores every buffer. Asynchronous CUDA execution
 failures are outside this guarantee, as for every sync-free protocol.
 
 Backends in graph mode only ever see the reserved storage
-(`GraphBuffers.derived_view`) and are constructed with the capacity so they
-can size their own state up front: the generated-FA wrapper is built with
-`use_cuda_graph=True` and reserved CSR buffers sized by the capacity, and its
-row budget is seeded with `capacity.total_q_tokens`
-(`_FaBackend._graph_bufs`, `_make_wrapper`); cuDNN's LSE gather indices, on
+(`GraphBuffers.derived_view`), bar a custom mask, and are constructed with
+the capacity so they can size their own state up front: the generated-FA
+wrapper is built with `use_cuda_graph=True` and reserved CSR buffers sized by
+the capacity, and its row budget is seeded with `capacity.total_q_tokens`
+(`_FaBackend._graph_bufs`, `_make_wrapper`); a masked plan builds its wrapper
+with the packed-mask storage as well (see "`custom_mask`" under the feature
+axes). That storage, like the wrapper's CSR copies, belongs to the wrapper and
+lies outside `GraphBuffers` and the transaction's rollback; the caller's mask
+tensor itself is read at plan time and never baked into the graph. cuDNN's LSE gather indices, on
 the fallback path, keep the capacity's row count; trtllm-gen's multi-CTA KV
 counter buffer is sized at plan from `(batch, heads, SM count)` and stays
 stable because the batch size is fixed.
@@ -973,10 +985,11 @@ Current preflight rules:
   `use_sinks=True`, a soft cap (the AttentionSink variant has no soft-cap
   hook) and a custom mask are declined as unverified (an fp8 KV cache with
   sinks is verified — ledger M22 — with `k_scale` folded into the launch
-  scale and `v_scale` applied to the whole output buffer). A custom mask in
-  graph mode raises `ValueError` (not the typed signal, since no other
-  backend takes custom masks): the wrapper's packed-mask storage is not part
-  of the capacity yet.
+  scale and `v_scale` applied to the whole output buffer). `fixed_split_size`
+  on a graph instance raises `ValueError` (not the typed signal, since no
+  other backend takes the control). A custom mask on a graph instance needs
+  no rule here: its storage is sized from the capacity, so every batch the
+  capacity admits fits.
 - `cudnn` (`_CudnnBackend.preflight`): the cudnn-frontend package must be
   importable.
 - `trtllm-gen`/`cake` (`_TrtllmGenBackend.preflight`): the page size must be
@@ -1351,8 +1364,34 @@ time, and frozen by the first graph-mode plan:
   concatenated in request order (`sum(q_len_i * kv_len_i)` elements, `True` =
   may attend). fa2 only. The FA backend ANDs it with the causal / window
   envelope (`_envelope_mask`) because `MaskMode.CUSTOM` replaces the kernel's
-  causal mask, so a mask never widens the envelope. Not available in graph
-  mode.
+  causal mask, so a mask never widens the envelope.
+  *Graph mode.* The legacy wrapper's graph protocol takes two more reserved
+  buffers, `custom_mask_buf` (the packed mask) and `mask_indptr_buf` (each
+  request's byte offset in it): every plan packs its mask and copies both
+  in, and a wrapper constructed with them selects `MaskMode.CUSTOM` on every
+  launch, with or without a mask in the plan. `_FaBackend` therefore has two
+  wrappers on a graph instance, a default one without mask storage for plans
+  without a mask and one with the storage (`_make_wrapper(None,
+  masked=True)`) for plans with one, and builds each on the first plan that
+  needs it. The controller freezes which of the two an instance uses (stage 2
+  above), so an instance holds one; each legacy wrapper costs an 8 MiB
+  device int workspace and an 8 MiB pinned mirror besides its reserved CSR
+  copies. The packed mask is reserved at
+  `_packed_mask_bytes(capacity)` =
+  `ceil(min(total_q_tokens * max_kv_len, max_q_len * flat_capacity * page_size) / 8) + batch_size`
+  bytes: each request packs on its own to `ceil(q_len_i * kv_len_i / 8)`
+  bytes, and the capacity bounds the mask positions both ways, so every batch
+  the capacity admits fits and the copy inside the wrapper's plan cannot fall
+  short. No `GraphCapacity` field is involved; like the flat form's dense
+  table, the storage exists once a plan needs it. Bytes past a batch's
+  packed mask keep earlier contents and are not read. A masked re-plan stays
+  free of synchronization (the wrapper packs from host-computed offsets).
+  With `causal=True` or a window the envelope is built on the device on
+  every plan, as one int32 running sum over the mask's length (about 6 bytes
+  of transient device memory per mask position, measured on B200 and pinned by
+  `test_envelope_mask_transient_memory_stays_a_few_bytes_per_position`; per-
+  position int64 index tensors cost 56); a caller whose mask already encodes
+  causality plans `causal=False`.
   *Packed masks (design note, WP-T).* The legacy wrapper also takes a
   pre-packed `packed_custom_mask`: a uint8 tensor produced by
   `segment_packbits(mask, mask_indptr, bitorder="little")`, i.e. each
@@ -1367,14 +1406,14 @@ time, and frozen by the first graph-mode plan:
   two passes. (2) A pass-through that skips the repack is correct only with
   `causal=False, window_left=-1` and would put the legacy encoding (bit
   order, per-request byte alignment, a second indptr) into the public
-  contract as an adapter detail, which this design forbids. (3) Custom masks
-  are not in the CUDA-graph capacity yet; a second representation before the
-  mask storage joins `GraphCapacity` would have to be revisited then. A
+  contract as an adapter detail, which this design forbids. (3) A second
+  representation doubles the mask contract (size check, frozen presence,
+  reserved storage in graph mode) for one caller-side saving that has not
+  been measured. A
   caller holding a legacy packed mask unpacks it once on the device
   (`(packed.unsqueeze(-1) >> torch.arange(8)) & 1`, per request, trimmed to
-  `q_len_i * kv_len_i`) and passes the bool mask. Revisit together with the
-  graph-mode mask storage; the pass-through variant is the candidate if a
-  consumer shows the repack on its plan path.
+  `q_len_i * kv_len_i`) and passes the bool mask. The pass-through variant is
+  the candidate if a consumer shows the repack on its plan path.
 - `use_sinks` / `run(sinks=)`: per-head attention sinks, one extra softmax
   denominator logit per head with no value contribution. fa2 and fa3 select
   the `AttentionSink` JIT variant wrapper at plan time (the default wrapper
@@ -1575,7 +1614,7 @@ and referred to by id elsewhere.
 | M23 | trtllm-gen, cake and cuDNN read the slots of a request's last page past `kv_len` (the masked probabilities are 0, but `0 * NaN` reaches the output); fa2 zeroes the tail before the PV product. The TensorSpeed and modular legacy suites poison exactly that tail and expect it ignored. | Input contract (`PagedAttentionMetadata` docstring, "In-page tail"): the tail must be finite, any finite content is exact. Not a backend defect — the legacy TensorSpeed kernel masks it, the shared native kernels do not. Measured on B200 with a NaN tail: fa2 is exact, trtllm-gen, cake and cuDNN are not; the contract therefore requires finite tails (no test pins the per-backend outcome). |
 | — | Only exact SM100 `(10, 0)` has a measured `auto` rule, fitted on GB200 with cudnn-frontend 1.32 / cuDNN 9.27. Its cuDNN region follows the library's gate, which holds from cuDNN 9.24, so cuDNN also leads there on cuDNN 9.24 to 9.26, for which this API has no timings. SM90 and the other SM10x parts take fixed orders keyed on `max_q_len`, SM8x and SM12x one fixed order; those orders are pinned by CPU tests and not measured through this API. On H100 the SM90 order differs from the legacy wrapper's `auto` (D2). | Needs a measured run per architecture; `explain()` shows the order a plan walked. |
 | — | The GB200 comparison flags a few CUDA-graph shapes that run the same backend under both APIs as confirmed regressions in each run (9 of the 219 main-list shapes, at most 6.8% and 21 us). The comparison flags as many when both measured slots run the legacy wrapper (about 3% of same-backend shapes per run; per-shape slot ratio 0.967 to 1.025 over 24 processes), so the flags measure the harness, not the API. | Read same-backend CUDA-graph rows against that A/A floor; see "Measurement basis". |
-| — | `custom_mask` with graph mode raises `ValueError`: the FA wrapper's packed-mask storage is not part of `GraphCapacity`. | Follow-up. |
+| — | A masked plan on a CUDA-graph instance matches the masked oracle, but is not the legacy wrapper's kernel choice: `plan()` has no `uniform_q_len` hint, so the query tile is sized from the capacity and the SM90 fp8-KV verify kernel the legacy wrapper dispatches for that hint is not reached (from the code; no SM90 run). With `causal=False` the result equals the legacy wrapper's; with `causal=True` the unified API ANDs the causal envelope into the mask, which the legacy `MaskMode.CUSTOM` ignores, by design. The envelope's transient device memory is measured (about 6 bytes per mask position); its wall time and the packing's per plan are not. | Benchmark item; `tests/experimental/paged_attention/test_paged_attention_fa_prepared.py::test_graph_capture_replan_replay_with_custom_mask`, `::test_masked_graph_replan_in_the_flat_form_at_page_size_one` and `::test_masked_graph_replan_under_an_inferred_capacity` pin the result (B200, bf16). |
 | — | The generated-FA backend re-plans its wrapper in place; a failure inside that plan can leave backend-internal state ahead of the published metadata. | Same caveat as the MLA generated backends. |
 | — | fa3 rows are compiled-checked only; the verification pool has no SM90 device. fa3 shares fa2's staged launch list, which has not been executed on SM90 either. | Needs one H100 run. |
 | — | Capacity substitution plans kernels for the capacity maxes, and a graph-mode instance ranks `auto` on those bounds and the host lengths of the first batch it plans successfully, and keeps that backend. A short batch replayed in a prefill-sized capacity stays on the capacity's choice; the performance effect on short batches is unmeasured. So is cuDNN frozen by a first batch inside the length-based extension of its SM100 region under a capacity far above that batch: the cuDNN plan declares the capacity's bounds, not a shape class of the batch. | Benchmark item. Plan the first batch with representative lengths, or pin the backend. |

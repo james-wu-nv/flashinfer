@@ -72,7 +72,8 @@ Prototype simplifications (documented, not hidden):
 - ``logits_soft_cap`` / ``custom_mask`` / ``use_sinks`` are explicit
   capability axes (fa2: all three; fa3: soft cap + sinks; trtllm-gen and
   cake: sinks; cuDNN: none) — a backend lacking a requested feature is excluded, never
-  silently bypassed.  Custom masks under CUDA-graph mode are follow-up work.
+  silently bypassed.  A CUDA-graph instance takes a custom mask too, under
+  the rule and with the reserved storage of stage 2 below.
 
 CUDA-graph lifecycle — three stages (``experimental/paged_attention/_graph.py``):
 
@@ -87,6 +88,17 @@ CUDA-graph lifecycle — three stages (``experimental/paged_attention/_graph.py`
     dtypes, heads, head dims, layout, paging form, page size): the captured
     kernels bake them in.  A later ``plan()`` that changes one is rejected
     before anything is written — construct a new instance and recapture.
+    Whether the plans pass a ``custom_mask`` is fixed the same way: the
+    values are per batch, but an instance whose first plan had a mask needs
+    one on every plan, and one whose first plan had none takes none.  The
+    first masked plan reserves the storage a captured launch reads the mask
+    from, one bit per mask position the capacity admits: about
+    ``min(total_q_tokens * max_kv_len, max_q_len * flat_capacity *
+    page_size) / 8`` bytes (``flat_capacity`` is ``batch_size *
+    table_width`` in the dense form).  The storage belongs to the fa
+    wrapper that plan builds: an instance holds the legacy wrapper of the
+    plans it makes and no other, each with its own 8 MiB int workspace and
+    pinned mirror.
 3.  ``plan()`` again per step, with the same arguments.  Only the batch
     changes.  It is staged into the reserved storage (rolled back on failure) and must fit the
     capacity: batch size, paging form and page size exact; total query
@@ -493,8 +505,10 @@ class PagedAttention:
           own int workspace).
 
         The reserved metadata storage, the generated-FA wrapper's 8 MiB int
-        workspace and its pinned mirror are per-instance costs outside this
-        buffer and not included.
+        workspace and its pinned mirror (one wrapper per kind of plan the
+        instance makes: plain, with sinks, with a graph-mode mask), and a
+        masked graph instance's packed-mask storage are per-instance costs
+        outside this buffer and not included.
         """
         from .experimental.paged_attention import (
             workspace_requirements as _workspace_requirements,
@@ -585,9 +599,12 @@ class PagedAttention:
           in request order (``sum(q_len_i * kv_len_i)`` elements, ``True`` =
           may attend), on this instance's device.  It is ANDed into the
           causal / sliding-window envelope, so ``causal=True`` plus a mask
-          never widens the envelope.  Not yet supported together with
-          ``use_cuda_graph=True``.  The legacy wrapper's pre-packed uint8
-          ``packed_custom_mask`` is not accepted (its bit layout is a kernel
+          never widens the envelope.  On a CUDA-graph instance every plan
+          passes the mask of its own batch, or none does (the first plan
+          decides, see the lifecycle above); a masked instance runs a batch
+          that needs no masking with an all-True mask of the batch's size
+          (the causal / window envelope still applies).  The legacy wrapper's
+          pre-packed uint8 ``packed_custom_mask`` is not accepted (its bit layout is a kernel
           detail; unpack it to bool once, see the design doc).
         - ``use_sinks``: declare that ``run()`` will pass per-head attention
           sinks (the backend plans its sink-aware kernel variant); ``run()``

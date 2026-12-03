@@ -218,14 +218,18 @@ def _validate_workspace_buffer(buf: Any) -> torch.Tensor:
 # re-planned and accepted).  So the first successful graph-mode plan freezes
 # the chosen backend plus every PlanMetadata field that is not a per-batch
 # value; a semantic kwarg added to PlanMetadata later is frozen automatically.
+# Of a custom mask the values are per batch and the presence is frozen: the
+# fa wrapper that holds reserved mask storage launches MaskMode.CUSTOM for
+# life, the one without it never does, and a graph captured on one of them
+# would replay it against a plan made on the other.
 # ---------------------------------------------------------------------------
 _PER_BATCH_FIELDS = frozenset(
     {
         "qo_indptr",
         "kv_seq_lens",
         "block_tables",
-        # per-batch mask values (a tensor; graph mode rejects custom masks in
-        # the fa preflight until the mask storage joins the capacity contract)
+        # per-batch mask values (a tensor); _frozen_contract freezes whether
+        # there is one
         "custom_mask",
         "qo_indptr_cpu",
         "kv_seq_lens_cpu",
@@ -249,6 +253,7 @@ def _frozen_contract(backend: str, meta: PlanMetadata) -> Dict[str, Any]:
     contract: Dict[str, Any] = {
         "backend": backend,
         "dense_table": meta.block_tables is not None,
+        "use_custom_mask": meta.custom_mask is not None,
     }
     for name in _semantic_fields():
         contract[name] = getattr(meta, name)
@@ -258,6 +263,23 @@ def _frozen_contract(backend: str, meta: PlanMetadata) -> Dict[str, Any]:
 def _check_frozen_contract(frozen: Dict[str, Any], current: Dict[str, Any]) -> None:
     for key, want in frozen.items():
         got = current.get(key)
+        if key == "use_custom_mask" and got != want:
+            # plan() takes ``custom_mask=``, not this key, and a masked
+            # instance has a way to run a batch that needs no masking
+            given = {True: "given", False: "not given"}
+            raise ValueError(
+                f"CUDA graph re-plan: custom_mask was {given[want]} to the first "
+                f"plan (captured) and is {given[got]} to this one; the captured "
+                "graph keeps launching the wrapper it was captured with, so a "
+                "graph instance takes a custom_mask on every plan or on none — "
+                + (
+                    "pass an all-True mask of the batch's size for a batch that "
+                    "needs no masking, or construct"
+                    if want
+                    else "construct"
+                )
+                + " a new PagedAttention for the new configuration and recapture"
+            )
         if got != want:
             raise ValueError(
                 f"CUDA graph re-plan: {key} changed from {want!r} (captured) to "
@@ -490,8 +512,10 @@ class PagedAttentionController:
         # batch's uploads and a fresh backend plan into the caller's graph
         _expect_not_capturing("plan()")
         if self._use_cuda_graph:
-            # Graph mode: backends only ever see the reserved storage, so the
-            # pointers a captured graph baked in stay valid across re-plans.
+            # Graph mode: backends only ever see the reserved storage -- bar
+            # a custom mask, which the fa backend packs into storage its own
+            # wrapper reserved -- so the pointers a captured graph baked in
+            # stay valid across re-plans.
             # The buffers stay a local until publication below: a first plan
             # that fails in the backend must not leave a capacity behind.
             if self._graph is None:

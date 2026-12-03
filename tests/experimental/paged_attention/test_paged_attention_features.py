@@ -383,11 +383,28 @@ def test_custom_mask_contract():
             else "custom attention mask not supported|unsupported compute capability",
         ):
             attn.plan(md, backend=backend, **_plan_kw(p, custom_mask=good))
-    # graph mode: named follow-up, not a fallback
+    # a CUDA-graph instance takes the same mask under the same contract; a
+    # mask that drops positions (keeping each query's own), so a dropped mask
+    # would show
+    gen = torch.Generator().manual_seed(103)
+    blocks = []
+    for lq, lkv in zip(q_lens.tolist(), p["kv_seq_lens_cpu"].tolist(), strict=True):
+        block = torch.rand(lq, lkv, generator=gen) < 0.6
+        rows = torch.arange(lq)
+        block[rows, lkv - lq + rows] = True
+        blocks.append(block.flatten())
+    mask = torch.cat(blocks).to(dev)
+    assert mask.numel() == numel and not mask.all()
     g = PagedAttention(scratch_workspace(dev), use_cuda_graph=True)
-    with pytest.raises(ValueError, match="follow-up"):
-        g.plan(md, backend="fa2", **_plan_kw(p, custom_mask=good))
+    with pytest.raises(ValueError, match="sum\\(q_len_i \\* kv_len_i\\)"):
+        g.plan(md, backend="fa2", **_plan_kw(p, custom_mask=mask[:-1]))
     assert g.backend is None
+    g.plan(md, backend="fa2", **_plan_kw(p, custom_mask=mask))
+    assert g.backend == "fa2"
+    out, lse = g.run(p["q"], (p["k_cache"], p["v_cache"]))
+    _assert_matches(out, lse, *_reference(p, custom_mask=mask))
+    plain_out, _ = _reference(p)
+    assert not torch.allclose(out.float(), plain_out.float(), atol=1e-2)
 
 
 # --------------------------------------------------------------------------

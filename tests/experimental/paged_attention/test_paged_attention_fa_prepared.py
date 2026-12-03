@@ -25,8 +25,9 @@ and without timing thresholds:
    dtype (another module), custom mask to plain; a rejected re-plan leaves
    the previous plan runnable through the path it was staged for.
 5. CUDA-graph mode: capture on buffers larger than the batch, re-plan
-   with other lengths and page ids, replay; no device allocation in a
-   ``run()`` with caller buffers.
+   with other lengths and page ids, replay -- also with a custom mask, which
+   the re-plan replaces in the wrapper's reserved packed-mask storage; no
+   device allocation in a ``run()`` with caller buffers.
 6. ``run()`` does not synchronize.
 7. Staging declines every wrapper state for which the legacy ``run()``
    leaves its plain path, and accounts for every attribute that ``run()``
@@ -108,12 +109,13 @@ def _problem(q_lens, kv_lens, *, seed, pool=None, **overrides):
     """``build_problem`` at 8 / 2 heads, head dim 128, page 16, bf16 unless
     overridden.  ``pool`` fixes the number of pages in the K/V pool, so
     batches with different lengths share the K/V shapes of a capture."""
-    pages = sum(-(-int(kv) // PAGE) for kv in kv_lens)
+    page = overrides.get("page_size", PAGE)
+    pages = sum(-(-int(kv) // page) for kv in kv_lens)
     kw = dict(
         num_qo_heads=8,
         num_kv_heads=2,
         head_dim_qk=128,
-        page_size=PAGE,
+        page_size=page,
         dtype=torch.bfloat16,
         pool_slack=8 if pool is None else pool - pages,
         device=DEVICE,
@@ -409,10 +411,8 @@ def _no_launch_of_a_drifted_list(request):
 
 
 def _drift_params():
-    for case, (_, plan_kw, _) in _CASES.items():
+    for case in _CASES:
         for graph in (False, True):
-            if graph and plan_kw.get("custom_mask"):
-                continue  # the fa backends take custom masks on eager instances only
             yield pytest.param(
                 case, graph, id=f"{case}-{'graph' if graph else 'eager'}"
             )
@@ -689,7 +689,9 @@ def test_rejected_replan_keeps_the_previous_plan_runnable(
         if fails_in == "slopes":
             failing.setattr("flashinfer.utils._get_cache_alibi_slopes_buf", boom)
         elif fails_in == "wrapper":
-            failing.setattr(backend_obj._wrapper, "plan", boom)
+            # the wrapper p2's plain plan uses (a sink-first instance has
+            # not built it yet)
+            failing.setattr(backend_obj._plain_wrapper(), "plan", boom)
         else:
             failing.setattr(planner, "plan", boom)
         with pytest.raises(RuntimeError, match="injected plan failure"):
@@ -770,6 +772,263 @@ def test_graph_capture_replan_replay(monkeypatch, backend, path, lse_mode):
         graph.replay()
         torch.cuda.synchronize()
         _assert_oracle(out, lse, p, plan_kw, run_kw)
+
+
+@pytest.mark.parametrize("path", ["direct", "wrapper_run"])
+@pytest.mark.parametrize(
+    "envelope",
+    [{}, dict(causal=False), dict(window_left=16)],
+    ids=["causal", "noncausal", "window"],
+)
+def test_graph_capture_replan_replay_with_custom_mask(monkeypatch, path, envelope):
+    """A masked plan on a CUDA-graph instance (fa2, the backend that takes a
+    mask): capture one run on buffers of 48 rows for a 32-row batch, replay;
+    re-plan -- without a synchronization -- with other query partitions, KV
+    lengths, page ids and another mask, replay; then a batch with a padding
+    request, which has no mask positions.  Each plan packs its mask, ANDed
+    with the plan's causal / window envelope, into the storage the captured
+    launch reads: another packed size and other per-request offsets each
+    time, in the same two buffers."""
+    backend = "fa2"
+    rows, pool, width = 48, 24, 10
+    batches = [
+        _problem(*_RAGGED, seed=61, pool=pool, table_width=width),
+        # one request above the planner's smallest split-KV chunk (8 pages of
+        # 16 tokens), so a re-plan changes the chunk structure under a mask
+        _problem(
+            [9, 2, 12, 6], [64, 30, 20, 150], seed=62, pool=pool, table_width=width
+        ),
+        _problem([5, 1, 17, 9], [40, 0, 17, 33], seed=63, pool=pool, table_width=width),
+    ]
+    plans = [
+        dict(envelope, custom_mask=_diagonal_safe_mask(p, 61 + i))
+        for i, p in enumerate(batches)
+    ]
+    assert len({kw["custom_mask"].numel() for kw in plans}) == len(plans)
+    if path == "wrapper_run":
+        _decline_staging(monkeypatch)
+    p1 = batches[0]
+    attn, backend_obj = _plan(
+        p1, backend, graph_capacity=_capacity(p1, rows=rows, max_q_len=32), **plans[0]
+    )
+    assert (backend_obj._staged is not None) == (path == "direct")
+    wrapper = backend_obj._active
+    # the instance builds the wrapper of its masked plans alone
+    assert wrapper is backend_obj._mask_wrapper and backend_obj._wrapper is None
+    reserved = (wrapper._custom_mask_buf, wrapper._mask_indptr_buf)
+    wrapper_runs = _spy_wrapper_run(monkeypatch, wrapper)
+
+    q, out, lse = _buffers(p1, rows=rows)
+    buffers = (q, p1["k_cache"].clone(), p1["v_cache"].clone(), out, lse)
+    kv = buffers[1:3]
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(2):  # module load outside the capture
+            attn.run(q, kv, out=out, lse=lse)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        attn.run(q, kv, out=out, lse=lse)
+    assert bool(wrapper_runs) == (path == "wrapper_run")
+
+    for p, plan_kw in zip(batches, plans, strict=True):
+        _load(buffers, p)
+        if p is not p1:
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                _plan(p, backend, attn=attn, **plan_kw)
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+            assert (backend_obj._staged is not None) == (path == "direct")
+            # the same wrapper and the same reserved storage, refilled
+            assert backend_obj._active is wrapper
+            assert wrapper._custom_mask_buf is reserved[0]
+            assert wrapper._mask_indptr_buf is reserved[1]
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_oracle(out, lse, p, plan_kw)
+
+
+def _replay_masked_batches(attn, batches, masks, *, causal, rows):
+    """Capture one run on the first batch's buffers (``rows`` query rows),
+    then for every batch: refill the buffers, re-plan with its mask --
+    without a synchronization, into the same wrapper and the same reserved
+    storage -- replay, and compare with the masked oracle (which must differ
+    from the unmasked one: the mask has to matter).  The storage's last
+    offset is the batch's packed size.  Returns the graph and its buffers."""
+    plan_kw = dict(causal=causal)
+    backend_obj = attn._impl._active
+    wrapper = backend_obj._active
+    assert wrapper is backend_obj._mask_wrapper and backend_obj._wrapper is None
+    storage = (wrapper._custom_mask_buf, wrapper._mask_indptr_buf)
+    p1 = batches[0]
+    q, out, lse = _buffers(p1, rows=rows)
+    buffers = (q, p1["k_cache"].clone(), p1["v_cache"].clone(), out, lse)
+    kv = buffers[1:3]
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(2):  # module load outside the capture
+            attn.run(q, kv, out=out, lse=lse)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        attn.run(q, kv, out=out, lse=lse)
+
+    for p, mask in zip(batches, masks, strict=True):
+        _load(buffers, p)
+        if p is not p1:
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                _plan(p, "fa2", attn=attn, custom_mask=mask, **plan_kw)
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+            assert backend_obj._active is wrapper
+            assert wrapper._custom_mask_buf is storage[0]
+            assert wrapper._mask_indptr_buf is storage[1]
+        graph.replay()
+        torch.cuda.synchronize()
+        packed = sum(
+            -(-lq * lkv // 8)
+            for lq, lkv in zip(
+                p["qo_indptr_cpu"].diff().tolist(),
+                p["kv_seq_lens_cpu"].tolist(),
+                strict=True,
+            )
+        )
+        assert int(storage[1][-1]) == packed <= storage[0].numel()
+        _assert_oracle(out, lse, p, dict(plan_kw, custom_mask=mask))
+        plain, _ = _oracle(p, plan_kw)
+        live = _live_rows(p)
+        n = p["q"].shape[0]
+        assert not torch.allclose(out[:n][live].float(), plain[live], **OUT_TOL)
+    return graph, buffers
+
+
+@pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
+def test_masked_graph_replan_in_the_flat_form_at_page_size_one(causal):
+    """The SGLang verify layout on a CUDA-graph instance: flat page ids, one
+    token per page.  Here the page budget (``max_q_len * flat_capacity *
+    page_size`` positions) is the bound that sizes the packed-mask storage --
+    in the dense form at page 16 the tighter one is always ``total_q_tokens *
+    max_kv_len`` -- so a batch that spends the whole budget has to fit.  Three
+    batches: uniform query lengths, the whole capacity, and a padding request
+    in the middle; the page-id buffer is over-allocated to the capacity."""
+    cap = GraphCapacity(
+        batch_size=4,
+        total_q_tokens=32,
+        max_q_len=8,
+        max_kv_len=96,
+        page_size=1,
+        kv_input_form="page_indices",
+        flat_capacity=120,
+    )
+    reserved = fa_backend._packed_mask_bytes(cap)
+    assert reserved == 8 * 120 // 8 + 4  # the page budget binds: 960 < 32 * 96
+    lens = [
+        ([4, 4, 4, 4], [40, 17, 30, 33]),
+        ([8, 8, 8, 8], [96, 24, 0, 0]),  # every page and query token
+        ([3, 1, 8, 5], [20, 0, 64, 33]),
+    ]
+    batches = []
+    for i, (q_lens, kv_lens) in enumerate(lens):
+        p = _problem(
+            q_lens,
+            kv_lens,
+            seed=70 + i,
+            pool=200,
+            page_size=1,
+            input_form="page_indices",
+        )
+        pad = cap.flat_capacity - p["kv_page_indices"].shape[0]
+        assert pad >= 0
+        p["kv_page_indices"] = torch.cat(
+            [p["kv_page_indices"], p["kv_page_indices"].new_zeros(pad)]
+        )
+        batches.append(p)
+    masks = [_diagonal_safe_mask(p, 80 + i) for i, p in enumerate(batches)]
+    attn, backend_obj = _plan(
+        batches[0], "fa2", graph_capacity=cap, causal=causal, custom_mask=masks[0]
+    )
+    assert backend_obj._active._custom_mask_buf.numel() == reserved
+    _replay_masked_batches(attn, batches, masks, causal=causal, rows=cap.total_q_tokens)
+
+
+def test_masked_graph_replan_under_an_inferred_capacity():
+    """``use_cuda_graph=True``: the capacity comes from the first plan, a
+    small batch (14 packed bytes), and the packed-mask storage is sized from
+    it -- the later batches use all of it (503 and 882 bytes, KV long enough
+    for several split-KV chunks, a padding request).  A re-plan that would
+    change the envelope is refused before anything is written, and the graph
+    still replays what it did."""
+    lens = [
+        ([1, 2, 1, 1], [16, 20, 17, 30]),
+        ([4, 4, 4, 4], [512, 300, 129, 64]),
+        ([13, 1, 1, 1], [500, 0, 40, 512]),
+    ]
+    batches = []
+    for i, (q_lens, kv_lens) in enumerate(lens):
+        p = _problem(q_lens, kv_lens, seed=90 + i, pool=80, table_width=32)
+        p["max_q_len"] = 16  # the declared per-request bound, as an engine passes it
+        batches.append(p)
+    masks = [_diagonal_safe_mask(p, 95 + i) for i, p in enumerate(batches)]
+    attn = PagedAttention(
+        scratch_workspace(torch.device(DEVICE), 64 << 20), use_cuda_graph=True
+    )
+    _plan(batches[0], "fa2", attn=attn, custom_mask=masks[0])
+    cap = attn._impl._graph.capacity
+    wrapper = attn._impl._active._active
+    reserved = fa_backend._packed_mask_bytes(cap)
+    assert wrapper._custom_mask_buf.numel() == reserved
+    assert reserved > max(-(-lq * lkv // 8) for lq, lkv in zip(*lens[0], strict=True))
+    graph, buffers = _replay_masked_batches(
+        attn, batches, masks, causal=True, rows=cap.total_q_tokens
+    )
+
+    out, lse = buffers[3], buffers[4]
+    before = (out.clone(), lse.clone())
+    with pytest.raises(ValueError, match="causal changed from True"):
+        _plan(batches[-1], "fa2", attn=attn, causal=False, custom_mask=masks[-1])
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, before[0]) and torch.equal(lse, before[1])
+
+
+@pytest.mark.parametrize(
+    "features, graph, built",
+    [
+        ({}, False, "default"),
+        ({}, True, "default"),
+        (dict(custom_mask=True), False, "default"),
+        (dict(custom_mask=True), True, "mask"),
+        (dict(use_sinks=True), False, "sink"),
+    ],
+    ids=["plain", "plain-graph", "mask-eager", "mask-graph", "sinks"],
+)
+def test_wrappers_are_built_by_the_plans_that_need_them(features, graph, built):
+    """An instance holds the legacy wrapper of the plans it makes and no
+    other: each wrapper owns an 8 MiB int workspace and its pinned mirror, so
+    a masked or sink instance does not also build the default one."""
+    p = _problem(*_RAGGED, seed=57, pool=24, table_width=6)
+    plan_kw = {}
+    if features.get("custom_mask"):
+        plan_kw["custom_mask"] = _diagonal_safe_mask(p, 57)
+    if features.get("use_sinks"):
+        plan_kw["use_sinks"] = True
+    attn, backend_obj = _plan(
+        p,
+        "fa2",
+        graph_capacity=_capacity(p, rows=p["q"].shape[0] + 8) if graph else None,
+        **plan_kw,
+    )
+    held = {
+        "default": backend_obj._wrapper,
+        "mask": backend_obj._mask_wrapper,
+        "sink": next(iter(backend_obj._sink_wrappers.values()), None),
+    }
+    assert {name for name, w in held.items() if w is not None} == {built}
+    assert backend_obj._active is held[built]
 
 
 @pytest.mark.parametrize("backend", FA_BACKENDS)

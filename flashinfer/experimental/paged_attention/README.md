@@ -132,7 +132,9 @@ CUDA graphs follow a three-stage lifecycle:
 2. The first graph-mode `plan()` freezes the backend and every semantic
    argument, and a later plan that changes one is rejected (a re-plan chooses
    from the frozen backend alone, so `explain()` then lists only that backend
-   in the order and the trace).
+   in the order and the trace). Whether the plans pass a `custom_mask` is
+   frozen the same way (on every plan or on none), and the first masked plan
+   reserves the packed-mask storage of the capacity.
 3. Calling `plan()` again with the same arguments then stages each step's
    batch into the reserved storage so the captured `run()` replays it.
 

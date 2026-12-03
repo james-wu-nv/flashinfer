@@ -5,8 +5,9 @@ Mirrors the reserved-buffer protocol of ``BatchPrefillWithPagedKVCacheWrapper``
 backends (``flashinfer/mla/_batch_mla/_backends/_fa_common.py``).
 
 A captured graph bakes in device pointers. In graph mode the controller
-therefore never hands a backend the caller's tensors or a fresh derivation:
-it owns one set of reserved buffers sized by a ``GraphCapacity`` — given
+therefore never hands a backend the caller's tensors or a fresh derivation
+(bar a custom mask, which the fa backend packs into storage its own wrapper
+reserved): it owns one set of reserved buffers sized by a ``GraphCapacity`` — given
 explicitly at construction or inferred from the FIRST plan (the capture
 shapes) — and every later ``plan()`` copies the new batch into them. Shapes a
 captured kernel depends on — batch size, table width, host maxes, total query

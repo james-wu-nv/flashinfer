@@ -1410,6 +1410,217 @@ def _fresh(cap, n_flat, dense):
     )
 
 
+def test_packed_mask_storage_holds_every_batch_of_a_capacity():
+    """``_packed_mask_bytes`` is what a masked CUDA-graph plan reserves for the
+    fa wrapper's packed custom mask (each request packed on its own to
+    ``ceil(q_len_i * kv_len_i / 8)`` bytes).  The wrapper copies a plan's
+    packed mask into it after it has moved its other reserved buffers, so the
+    reservation must hold every batch the capacity admits: random batches in
+    both paging forms, and the batches that spend the capacity (the longest
+    contexts first, query tokens on them first)."""
+    from flashinfer.experimental.paged_attention._backends.fa_backend import (
+        _packed_mask_bytes,
+    )
+
+    rng = np.random.default_rng(20261202)
+
+    def packed(q_lens, kv_lens):
+        return int(
+            sum(
+                (int(q) * int(kv) + 7) // 8
+                for q, kv in zip(q_lens, kv_lens, strict=True)
+            )
+        )
+
+    def spend(cap, kv_lens):
+        """Query tokens on the longest contexts first, up to the capacity."""
+        left, q_lens = cap.total_q_tokens, []
+        for _ in kv_lens:
+            q_lens.append(min(cap.max_q_len, left))
+            left -= q_lens[-1]
+        return q_lens
+
+    for _ in range(400):
+        b = int(rng.integers(1, 9))
+        max_kv = int(rng.integers(1, 200))
+        max_q = int(rng.integers(1, 40))
+        total_q = int(rng.integers(max_q, max_q * b + 1))
+        if rng.integers(2):
+            page = int(rng.choice([8, 16, 32]))
+            width = -(-max_kv // page)
+            cap = GraphCapacity(
+                batch_size=b,
+                total_q_tokens=total_q,
+                max_q_len=max_q,
+                max_kv_len=max_kv,
+                page_size=page,
+                table_width=width,
+            )
+        else:
+            page = int(rng.choice([1, 2, 16]))
+            width = -(-max_kv // page)
+            cap = GraphCapacity(
+                batch_size=b,
+                total_q_tokens=total_q,
+                max_q_len=max_q,
+                max_kv_len=max_kv,
+                page_size=page,
+                kv_input_form="page_indices",
+                flat_capacity=int(rng.integers(width, width * b + 1)),
+            )
+        reserved = _packed_mask_bytes(cap)
+        # the batch that spends the capacity: as many requests at max_kv_len
+        # as the page budget allows, the rest of the pages on one more
+        pages_left, kv_full = cap.flat_capacity, []
+        for _ in range(b):
+            pages = min(width, pages_left)
+            pages_left -= pages
+            kv_full.append(min(max_kv, pages * page))
+        assert packed(spend(cap, kv_full), kv_full) <= reserved, cap
+        for _ in range(8):
+            kv_lens, pages_left = [], cap.flat_capacity
+            for _ in range(b):
+                kv = int(rng.integers(0, min(max_kv, pages_left * page) + 1))
+                pages_left -= -(-kv // page)
+                kv_lens.append(kv)
+            kv_lens.sort(reverse=True)
+            q_lens, left = [], total_q
+            for _ in range(b):
+                q_lens.append(int(rng.integers(0, min(max_q, left) + 1)))
+                left -= q_lens[-1]
+            assert packed(q_lens, kv_lens) <= reserved, (cap, q_lens, kv_lens)
+            assert packed(spend(cap, kv_lens), kv_lens) <= reserved, (cap, kv_lens)
+    # the reservation follows the capacity closely: all four requests at
+    # max_kv_len with every query token spent pack to 320 of its 324 bytes
+    dense = GraphCapacity(
+        batch_size=4,
+        total_q_tokens=40,
+        max_q_len=16,
+        max_kv_len=64,
+        page_size=16,
+        table_width=4,
+    )
+    assert _packed_mask_bytes(dense) == 324
+    assert packed([16, 16, 4, 4], [64] * 4) == 320
+    # the flat form's page budget bounds it where few pages back long queries
+    flat = GraphCapacity(
+        batch_size=4,
+        total_q_tokens=40,
+        max_q_len=16,
+        max_kv_len=64,
+        page_size=16,
+        kv_input_form="page_indices",
+        flat_capacity=4,
+    )
+    assert _packed_mask_bytes(flat) == 16 * 4 * 16 // 8 + 4
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="CUDA required"
+            ),
+        ),
+    ],
+)
+def test_envelope_mask_matches_a_per_position_oracle(device):
+    """``_envelope_mask`` ANDs a caller's flattened mask with the causal /
+    window envelope the fa backend folds into it (``MaskMode.CUSTOM`` replaces
+    the kernel's own causal mask).  Position ``(p, j)`` of a request with
+    ``q_len`` queries over ``kv_len`` keys is inside the envelope when
+    ``j <= kv_len - q_len + p`` (causal) and ``j >= kv_len - q_len + p -
+    window_left`` (window).  Random batches with padding requests (no KV),
+    requests without queries and short and long contexts, against a loop
+    over the positions."""
+    from flashinfer.experimental.paged_attention._backends.fa_backend import (
+        _envelope_mask,
+    )
+
+    rng = np.random.default_rng(20261203)
+    for _ in range(150):
+        b = int(rng.integers(1, 7))
+        q = [int(rng.choice([0, 1, 2, 5, 17])) for _ in range(b)]
+        kv = [int(rng.choice([0, 1, 3, 8, 40, 130])) for _ in range(b)]
+        qo = torch.tensor([0, *np.cumsum(q)], dtype=torch.int32)
+        kv_t = torch.tensor(kv, dtype=torch.int32)
+        total = sum(x * y for x, y in zip(q, kv, strict=True))
+        mask = torch.rand(total, device=device) > 0.3
+        before = mask.clone()
+        for causal, window in (
+            (True, -1),
+            (True, 0),
+            (True, 4),
+            (True, 1000),
+            (False, 0),
+            (False, 4),
+            (False, -1),
+        ):
+            meta = SimpleNamespace(
+                causal=causal,
+                window_left=window,
+                batch_size=b,
+                qo_indptr=qo.to(device),
+                kv_seq_lens=kv_t.to(device),
+                qo_indptr_cpu=qo,
+                kv_seq_lens_cpu=kv_t,
+            )
+            want, at = [], 0
+            for lq, lkv in zip(q, kv, strict=True):
+                for p in range(lq):
+                    diag = lkv - lq + p
+                    for j in range(lkv):
+                        keep = bool(before[at].item())
+                        keep &= (not causal) or j <= diag
+                        keep &= window < 0 or j >= diag - window
+                        want.append(keep)
+                        at += 1
+            got = _envelope_mask(mask, meta)
+            assert got.dtype == torch.bool and got.shape == mask.shape
+            assert got.tolist() == want, (q, kv, causal, window)
+            assert torch.equal(mask, before), "the caller's mask was modified"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("window", [-1, 64], ids=["causal", "window"])
+def test_envelope_mask_transient_memory_stays_a_few_bytes_per_position(window):
+    """Every masked re-plan of a graph instance builds the envelope again, so
+    its transient device memory is a per-step cost: one int32 running sum
+    (about 6 bytes a position, measured), not per-position int64 index
+    tensors (56 bytes a position, which a verify bucket of 8 requests x 16
+    tokens over a 131072-token context would pay as ~1 GB each step)."""
+    from flashinfer.experimental.paged_attention._backends.fa_backend import (
+        _envelope_mask,
+    )
+
+    dev = "cuda:0"
+    q, kv = [16] * 8, [480] * 8
+    qo = torch.tensor([0, *np.cumsum(q)], dtype=torch.int32)
+    kv_t = torch.tensor(kv, dtype=torch.int32)
+    positions = sum(x * y for x, y in zip(q, kv, strict=True))
+    mask = torch.rand(positions, device=dev) > 0.3
+    meta = SimpleNamespace(
+        causal=True,
+        window_left=window,
+        batch_size=len(q),
+        qo_indptr=qo.to(dev),
+        kv_seq_lens=kv_t.to(dev),
+        qo_indptr_cpu=qo,
+        kv_seq_lens_cpu=kv_t,
+    )
+    _envelope_mask(mask, meta)  # allocator warm-up
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated(dev)
+    torch.cuda.reset_peak_memory_stats(dev)
+    _envelope_mask(mask, meta)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated(dev) - base
+    assert peak <= 8 * positions, f"{peak / positions:.1f} bytes per position"
+
+
 def test_csr_staging_writes_only_the_live_prefix_of_the_reserved_flat_buffer():
     gb = _cpu_reserved(CAP_CSR)
     n = 300

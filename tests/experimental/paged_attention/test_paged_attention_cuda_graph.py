@@ -32,6 +32,11 @@ Contract under test (``PagedAttention(workspace, use_cuda_graph=True)``):
 10. An instance built without ``graph_capacity`` / ``use_cuda_graph=True``
     cannot be captured: its ``run()`` raises ``RuntimeError`` under capture
     and the published plan stays runnable.
+11. A custom mask (fa2): the first masked plan reserves the packed-mask
+    storage, sized from the capacity, and every later plan refills it; the
+    first graph-mode plan also fixes whether the instance takes a mask at
+    all (capture, re-plan with another mask and replay are in
+    ``test_paged_attention_fa_prepared.py``).
 """
 
 import dataclasses
@@ -40,6 +45,7 @@ import gc
 import pytest
 import torch
 
+from flashinfer.experimental.paged_attention._backends import fa_backend
 from flashinfer.experimental.paged_attention._graph import GraphBuffers, Transaction
 from flashinfer.prefill import (
     GraphCapacity,
@@ -534,6 +540,9 @@ def test_frozen_contract_covers_every_semantic_field():
     names = {f.name for f in dataclasses.fields(PlanMetadata)}
     semantic = set(_controller._semantic_fields())
     assert semantic == names - _controller._PER_BATCH_FIELDS
+    # of a custom mask the values are per batch and the presence is frozen
+    # (test_graph_replan_rejects_custom_mask_drift)
+    assert "custom_mask" in _controller._PER_BATCH_FIELDS
     assert semantic >= {
         "kv_input_form",
         "page_size",
@@ -604,6 +613,168 @@ def test_graph_replan_rejects_semantic_drift(field, drift):
     ref_out, ref_lse = _reference(p)
     torch.testing.assert_close(out.float(), ref_out, **OUT_TOL)
     torch.testing.assert_close(lse, ref_lse, **LSE_TOL)
+
+
+def _mask_of(p, seed):
+    """Random flattened per-request masks for ``p`` that keep every query's
+    own position, so no row of a live request is fully masked."""
+    g = torch.Generator().manual_seed(seed)
+    blocks = [torch.zeros(0, dtype=torch.bool)]
+    for lq, lkv in zip(
+        p["qo_indptr_cpu"].diff().tolist(), p["kv_seq_lens_cpu"].tolist(), strict=True
+    ):
+        if lkv == 0:
+            continue
+        block = torch.rand(lq, lkv, generator=g) < 0.6
+        rows = torch.arange(lq)
+        block[rows, lkv - lq + rows] = True
+        blocks.append(block.flatten())
+    return torch.cat(blocks).to(p["device"])
+
+
+def _masked_reference(p, mask):
+    return reference_paged_prefill(
+        p["q"],
+        p["k_ref"],
+        p["v_ref"],
+        p["qo_indptr_cpu"],
+        p["kv_seq_lens_cpu"],
+        p["block_tables"],
+        p["page_size"],
+        True,
+        custom_mask=mask,
+    )
+
+
+@pytest.mark.parametrize("captured", ["mask", "no_mask"])
+def test_graph_replan_rejects_custom_mask_drift(captured):
+    """The first graph-mode plan fixes whether the instance takes a custom
+    mask: the captured graph launches the wrapper it was captured with --
+    the one with the reserved mask storage, which launches MaskMode.CUSTOM
+    on whatever it holds, or the one without -- and a plan of the other kind
+    would plan the other wrapper, which the graph never launches.  Either
+    change is rejected, naming ``custom_mask``, before anything is written,
+    as is a mask of the wrong size, and the captured graph still replays the
+    captured plan."""
+    p = make_problem(seed=58, **_SHAPE)
+    _resolve_or_skip(p, "fa2")
+    dev = torch.device(p["device"])
+    mask = _mask_of(p, 58)
+    first, drift = (
+        (dict(custom_mask=mask), {})
+        if captured == "mask"
+        else ({}, dict(custom_mask=mask))
+    )
+    attn = PagedAttention(scratch_workspace(dev), use_cuda_graph=True)
+    q, k, v = p["q"].clone(), p["k_cache"].clone(), p["v_cache"].clone()
+    out = torch.empty(
+        q.shape[0], p["num_qo_heads"], p["head_dim_vo"], dtype=q.dtype, device=dev
+    )
+    lse = torch.empty(q.shape[0], p["num_qo_heads"], dtype=torch.float32, device=dev)
+    _plan_with(attn, p, **first)
+    attn.run(q, (k, v), out=out, lse=lse)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        attn.run(q, (k, v), out=out, lse=lse)
+    g.replay()
+    torch.cuda.synchronize()
+    before_out, before_lse = out.clone(), lse.clone()
+
+    with pytest.raises(
+        ValueError,
+        match="CUDA graph re-plan: custom_mask was "
+        + ("given" if captured == "mask" else "not given"),
+    ) as e:
+        _plan_with(attn, p, **drift)
+    # a masked instance can run a batch that needs no masking: an all-True mask
+    assert ("all-True mask" in str(e.value)) == (captured == "mask")
+    if captured == "mask":
+        with pytest.raises(ValueError, match=r"sum\(q_len_i \* kv_len_i\)"):
+            _plan_with(attn, p, custom_mask=mask[:-1])
+
+    assert attn.backend == "fa2"
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, before_out) and torch.equal(lse, before_lse)
+    ref_out, ref_lse = _masked_reference(p, first.get("custom_mask"))
+    torch.testing.assert_close(out.float(), ref_out, **OUT_TOL)
+    torch.testing.assert_close(lse, ref_lse, **LSE_TOL)
+    if captured == "mask":
+        assert not torch.allclose(out.float(), _reference(p)[0], **OUT_TOL)
+
+
+def test_masked_graph_plan_reserves_packed_mask_storage_for_the_capacity():
+    """The first masked plan of a CUDA-graph instance reserves the fa
+    wrapper's packed-mask storage, sized from the capacity and not from that
+    batch, and later plans refill the same storage.  It holds the batch that
+    spends the whole capacity (every query token, every request at
+    ``max_kv_len``) and one whose requests all end in a partial byte."""
+    shape = dict(
+        num_qo_heads=8,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        page_size=16,
+        dtype=torch.bfloat16,
+        table_width=4,
+        pool_slack=0,
+    )
+    small = build_problem([1, 2, 3, 4], [16, 20, 33, 64], seed=71, **shape)
+    _resolve_or_skip(small, "fa2")
+    dev = torch.device(small["device"])
+    cap = GraphCapacity(
+        batch_size=4,
+        total_q_tokens=40,
+        max_q_len=16,
+        max_kv_len=64,
+        page_size=16,
+        table_width=4,
+    )
+    reserved = fa_backend._packed_mask_bytes(cap)
+    assert reserved == 40 * 64 // 8 + 4
+    attn = PagedAttention(scratch_workspace(dev), graph_capacity=cap)
+    # buffers of the capacity's rows: the batches are row prefixes of them
+    rows, heads, dim = cap.total_q_tokens, shape["num_qo_heads"], shape["head_dim_qk"]
+    q = torch.zeros(rows, heads, dim, dtype=shape["dtype"], device=dev)
+    out = torch.empty_like(q)
+    lse = torch.empty(rows, heads, dtype=torch.float32, device=dev)
+
+    storage = None
+    for seed, (q_lens, kv_lens) in enumerate(
+        [
+            ([1, 2, 3, 4], [16, 20, 33, 64]),
+            ([16, 16, 4, 4], [64, 64, 64, 64]),  # the whole capacity
+            ([3, 5, 7, 1], [61, 63, 59, 3]),  # no request packs to whole bytes
+        ],
+        start=71,
+    ):
+        p = build_problem(q_lens, kv_lens, seed=seed, **shape)
+        mask = _mask_of(p, seed)
+        packed = sum(
+            (lq * lkv + 7) // 8 for lq, lkv in zip(q_lens, kv_lens, strict=True)
+        )
+        assert packed <= reserved
+        _plan_with(attn, p, custom_mask=mask)
+        backend = attn._impl._active
+        wrapper = backend._active
+        assert wrapper is backend._mask_wrapper
+        # the wrapper of plans without a mask is built by the first plan that
+        # needs it: a masked instance never does
+        assert backend._wrapper is None
+        if storage is None:
+            storage = (wrapper._custom_mask_buf, wrapper._mask_indptr_buf)
+            assert storage[0].numel() == reserved
+            assert storage[0].dtype == torch.uint8
+            assert tuple(storage[1].shape) == (cap.batch_size + 1,)
+        assert wrapper._custom_mask_buf is storage[0]
+        assert wrapper._mask_indptr_buf is storage[1]
+        n = p["q"].shape[0]
+        q[:n] = p["q"]
+        attn.run(q, (p["k_cache"], p["v_cache"]), out=out, lse=lse)
+        torch.cuda.synchronize()
+        assert int(storage[1][-1]) == packed
+        ref_out, ref_lse = _masked_reference(p, mask)
+        torch.testing.assert_close(out[:n].float(), ref_out, **OUT_TOL)
+        torch.testing.assert_close(lse[:n], ref_lse, **LSE_TOL)
 
 
 def test_graph_capacity_validation():

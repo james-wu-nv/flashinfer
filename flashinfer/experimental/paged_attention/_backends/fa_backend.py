@@ -6,7 +6,9 @@ mirrors (``FORM_HOST_ARRAYS``), so the wrapper's ``non_blocking`` uploads of
 them are real asynchronous copies; from pageable memory they would each be a
 blocking staging copy (ledger M6, the vLLM pin_host_range_buf lesson).  The
 generated FA wrapper holds its own plan state, so this backend keeps one
-wrapper instance as stable storage and re-plans it in place.
+wrapper instance per kind of plan as stable storage and re-plans it in place;
+each is built by the first plan that needs it, so an instance holds only the
+wrappers (8 MiB of int workspace and its pinned mirror each) its plans used.
 
 Launch: plan() goes through the wrapper's plan(), run() does not go through
 its run().  That run() hands the module's ``paged_run`` a positional argument
@@ -19,7 +21,13 @@ among them).
 Features: ``logits_soft_cap`` and ``custom_mask`` go to the wrapper's plan()
 (the kernel's own soft-cap variant; the mask in the legacy flattened
 per-request layout, ANDed here with the causal / sliding-window envelope
-because MaskMode.CUSTOM replaces the kernel's causal mask).  Attention sinks
+because MaskMode.CUSTOM replaces the kernel's causal mask).  In CUDA-graph
+mode a masked plan goes to a wrapper of its own, built with the reserved
+packed-mask storage the legacy wrapper's graph protocol takes
+(``custom_mask_buf`` / ``mask_indptr_buf``): a wrapper constructed with that
+storage runs MaskMode.CUSTOM on every launch, so plans without a mask need
+the default wrapper (the controller freezes which of the two an instance
+uses, so an instance builds one).  Attention sinks
 are the ``AttentionSink`` JIT variant (``BatchAttentionWithAttentionSinkWrapper``):
 the default wrapper's ``run(sinks=)`` reaches the kernel only on the
 trtllm-gen path, and its standard fa2 / fa3 adapter refuses a sink tensor
@@ -47,33 +55,71 @@ def _envelope_mask(custom_mask: torch.Tensor, meta: PlanMetadata) -> torch.Tenso
 
     Device ops only, from the device metadata the plan already holds: no
     host-to-device copy (the mirrors are never uploaded here) and no sync
-    (``repeat_interleave`` gets its ``output_size`` from the mask, whose
-    length the contract pinned to ``sum(q_len_i * kv_len_i)``).  Positions
-    follow the oracle: query ``p`` of a request sits at absolute KV position
-    ``kv_len - q_len + p``.
+    (``repeat_interleave`` gets its ``output_size`` from the host mirrors).
+    Positions follow the oracle: query ``p`` of a request sits at absolute KV
+    position ``kv_len - q_len + p``, so a mask position ``(p, j)`` is inside
+    the envelope when ``j - (kv_len - q_len + p)`` is at most 0 (causal) and
+    at least ``-window_left`` (window).
+
+    That distance is a running sum, so the envelope is one ``cumsum`` over
+    the mask's length: every position adds 1, and the first position of each
+    query row carries the step to the row's own starting distance (the first
+    row of a request starts at ``q_len - kv_len``, every later row steps back
+    by ``kv_len``).  Each request's sum ends at 0, so requests need no reset
+    of their own, and a request without a KV range owns no positions.  It
+    holds one int32 of the mask's length where a request id, a row id and a
+    column id per position would hold six int64 (about 5 against 56 bytes per
+    mask position, measured).
     """
     if not meta.causal and meta.window_left < 0:
         return custom_mask
-    dev = custom_mask.device
     total = custom_mask.numel()
+    if total == 0:
+        return custom_mask
+    dev = custom_mask.device
     q_lens = meta.qo_indptr.diff().to(torch.int64)
     kv_lens = meta.kv_seq_lens.to(torch.int64)
-    sizes = q_lens * kv_lens
-    starts = torch.cumsum(sizes, 0) - sizes
+    # the query rows that own mask positions: those of the requests with KV
+    rows = torch.where(kv_lens > 0, q_lens, torch.zeros_like(q_lens))
+    n_rows = int(meta.qo_indptr_cpu.diff()[meta.kv_seq_lens_cpu > 0].sum())
     req = torch.repeat_interleave(
-        torch.arange(meta.batch_size, device=dev), sizes, output_size=total
+        torch.arange(meta.batch_size, device=dev), rows, output_size=n_rows
     )
-    off = torch.arange(total, device=dev) - starts[req]
+    row = torch.arange(n_rows, device=dev) - (torch.cumsum(rows, 0) - rows)[req]
     kv_len = kv_lens[req]
-    q_pos = torch.div(off, kv_len, rounding_mode="floor")
-    kv_pos = off - q_pos * kv_len
-    diag = kv_len - q_lens[req] + q_pos
-    allowed = custom_mask
+    sizes = q_lens * kv_lens
+    first = (torch.cumsum(sizes, 0) - sizes)[req] + row * kv_len
+    distance = torch.ones(total, dtype=torch.int32, device=dev)
+    distance[first] = torch.where(row == 0, q_lens[req] - kv_len, -kv_len).to(
+        torch.int32
+    )
+    torch.cumsum(distance, 0, dtype=torch.int32, out=distance)
+    allowed = custom_mask.clone()
     if meta.causal:
-        allowed = allowed & (kv_pos <= diag)
+        allowed &= distance <= 0
     if meta.window_left >= 0:
-        allowed = allowed & (kv_pos >= diag - meta.window_left)
+        allowed &= distance >= -meta.window_left
     return allowed
+
+
+def _packed_mask_bytes(capacity) -> int:
+    """Bytes that hold the wrapper's packed custom mask of any batch a graph
+    capacity admits.
+
+    The wrapper packs each request's ``(q_len_i, kv_len_i)`` mask on its own,
+    eight positions per byte, to ``ceil(q_len_i * kv_len_i / 8)`` bytes
+    (``_pack_custom_mask`` in ``flashinfer/prefill.py``): at most an eighth of
+    the mask positions plus one byte per request.  The capacity bounds the
+    positions two ways, and the smaller holds: every ``kv_len_i`` is at most
+    ``max_kv_len`` and the ``q_len_i`` add up to at most ``total_q_tokens``;
+    every ``q_len_i`` is at most ``max_q_len`` and the ``kv_len_i`` add up to
+    at most the tokens of ``flat_capacity`` pages.
+    """
+    positions = min(
+        capacity.total_q_tokens * capacity.max_kv_len,
+        capacity.max_q_len * capacity.flat_capacity * capacity.page_size,
+    )
+    return (positions + 7) // 8 + capacity.batch_size
 
 
 # ---------------------------------------------------------------------------
@@ -214,15 +260,20 @@ class _FaBackend:
 
         # a fact of the device (the wrapper's run() looks it up on every call)
         self._enable_pdl = device_support_pdl(workspace.device)
-        # The default-variant wrapper is the stable storage for plain plans;
-        # attention sinks need the AttentionSink JIT variant, whose module is
-        # specialized per (dtypes, head dims, sliding window), so those
-        # wrappers are built on first use and kept alongside it.
-        self._wrapper = self._make_wrapper(None)
+        # Wrappers are built by the first plan that needs one and kept (a
+        # wrapper is the stable storage its captured kernels read).  The
+        # default variant serves plain plans (on a CUDA-graph instance, plans
+        # without a mask); attention sinks need the AttentionSink JIT variant,
+        # whose module is specialized per (dtypes, head dims, sliding window);
+        # in CUDA-graph mode a masked plan needs the wrapper built with the
+        # reserved packed-mask storage.  An instance whose plans all use sinks,
+        # or all use a mask, never builds the default one.
+        self._wrapper: Optional[Any] = None
         self._sink_wrappers: Dict[Tuple, Any] = {}
+        self._mask_wrapper: Optional[Any] = None
         # per wrapper: the stream point after its last schedule upload (see plan)
         self._upload_events: Dict[int, torch.cuda.Event] = {}
-        self._active = self._wrapper
+        self._active: Optional[Any] = None
         # the active plan's direct launch (_stage_paged_run), None when run()
         # must go through the wrapper's own run()
         self._staged: Optional[Tuple[Any, list, torch.dtype]] = None
@@ -231,7 +282,7 @@ class _FaBackend:
         self._total_q_tokens = 0
         self._head_dim_vo = 0
 
-    def _graph_bufs(self) -> Dict[str, torch.Tensor]:
+    def _graph_bufs(self, masked: bool = False) -> Dict[str, torch.Tensor]:
         # The wrapper's own CUDA-graph protocol: it copies each plan's CSR
         # metadata into these reserved buffers, so the captured kernel keeps
         # reading valid pointers across re-plans.
@@ -240,15 +291,29 @@ class _FaBackend:
             return {}
         b = cap.batch_size
         i32 = dict(dtype=torch.int32, device=self._device)
-        return dict(
+        bufs = dict(
             use_cuda_graph=True,
             qo_indptr_buf=torch.zeros(b + 1, **i32),
             paged_kv_indptr_buf=torch.zeros(b + 1, **i32),
             paged_kv_indices_buf=torch.zeros(cap.flat_capacity, **i32),
             paged_kv_last_page_len_buf=torch.zeros(b, **i32),
         )
+        if masked:
+            # The same protocol for a custom mask: each plan packs its mask
+            # and copies it, with the per-request offsets, into this storage.
+            # A wrapper that holds it selects MaskMode.CUSTOM for every
+            # launch, with or without a mask in the plan, so only the wrapper
+            # of masked plans gets it.  The bytes past a batch's packed mask
+            # keep earlier contents; the kernel reads within the offsets.
+            bufs.update(
+                custom_mask_buf=torch.zeros(
+                    _packed_mask_bytes(cap), dtype=torch.uint8, device=self._device
+                ),
+                mask_indptr_buf=torch.zeros(b + 1, **i32),
+            )
+        return bufs
 
-    def _make_wrapper(self, sink_key: Optional[Tuple]):
+    def _make_wrapper(self, sink_key: Optional[Tuple], *, masked: bool = False):
         if sink_key is None:
             from ....prefill import BatchPrefillWithPagedKVCacheWrapper
 
@@ -256,7 +321,7 @@ class _FaBackend:
                 self._workspace,
                 self._kv_layout,
                 backend=self.name,
-                **self._graph_bufs(),
+                **self._graph_bufs(masked),
             )
         else:
             from ....attention._core import BatchAttentionWithAttentionSinkWrapper
@@ -284,6 +349,12 @@ class _FaBackend:
             wrapper._max_total_num_rows = self._graph_capacity.total_q_tokens
         return wrapper
 
+    def _plain_wrapper(self):
+        """The default-variant wrapper, built by the first plan that uses it."""
+        if self._wrapper is None:
+            self._wrapper = self._make_wrapper(None)
+        return self._wrapper
+
     @staticmethod
     def _sink_key(meta: PlanMetadata) -> Tuple:
         # the variant module only distinguishes windowed / unwindowed
@@ -298,7 +369,8 @@ class _FaBackend:
     def preflight(self, meta: PlanMetadata) -> None:
         """Batch-specific checks, no allocation: typed unsupported for what
         another candidate may still serve (the workspace check included); the
-        one plain ValueError at the end is not a fallback case."""
+        one plain ValueError (fixed_split_size on a CUDA-graph instance) is
+        not a fallback case."""
         if self.name == "fa3":
             from ....utils import is_sm90a_supported
 
@@ -337,15 +409,6 @@ class _FaBackend:
                 raise _BackendPlanUnsupportedError(
                     f"{self.name} attention sinks with a custom mask are not verified"
                 )
-        if meta.custom_mask is not None and self._graph_capacity is not None:
-            # Not a fallback case (no other backend takes custom masks): the
-            # wrapper's reserved packed-mask storage (custom_mask_buf /
-            # mask_indptr_buf) is not wired into the graph capacity yet.
-            raise ValueError(
-                "custom_mask with use_cuda_graph=True is follow-up work for the "
-                "fa backends (reserved packed-mask storage is not part of the "
-                "graph capacity yet); plan the masked batch on an eager instance"
-            )
 
     # ------------------------- scratch workspace -------------------------
 
@@ -664,8 +727,18 @@ class _FaBackend:
             if wrapper is None:
                 wrapper = self._make_wrapper(key)
                 self._sink_wrappers[key] = wrapper
+        elif custom_mask is not None and self._graph_capacity is not None:
+            # Reserved on the first masked plan and kept: a captured launch
+            # reads the packed mask from this storage, and the wrapper's plan
+            # refills it from each plan's mask.  Sized from the capacity
+            # (_packed_mask_bytes), so every batch the capacity admits fits
+            # and the copy in the wrapper's plan cannot fall short after that
+            # plan has moved its other reserved buffers.
+            wrapper = self._mask_wrapper
+            if wrapper is None:
+                wrapper = self._mask_wrapper = self._make_wrapper(None, masked=True)
         else:
-            wrapper = self._wrapper
+            wrapper = self._plain_wrapper()
         # The ALiBi slopes of the staged launch (one buffer per head count and
         # device, cached for the process; the wrapper's run() looks it up on
         # every call) are allocated on first use, so the lookup can fail.  It
