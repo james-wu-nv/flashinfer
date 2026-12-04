@@ -5,7 +5,7 @@ with a ``Q_PAGED_KV_NHD`` / ``Q_PAGED_KV_HND`` layout; SM90 and SM12x only).
 No ``PagedAttention`` backend runs FMHA v2 (the unified "trtllm-gen" backend
 is a different TRT-LLM kernel family), so every paged id is an expected
 failure naming the missing backend, plus the other missing API a case needs
-(fp8 q with an output dtype of its own, skip-softmax, chunked attention).
+(an fp8 q on SM90 / SM12x, skip-softmax, chunked attention).
 The legacy grids, ids and skip conditions (SM90a / SM12x gates included) are
 kept, so on B200 these rows skip like the legacy; the non-paged layout rows
 of a mixed grid skip as out of scope.
@@ -76,8 +76,8 @@ LEGACY_MAP = [
         ["test_trtllm_fmha_v2_prefill"],
         "unsupported-by-design",
         "same grid, ids and legacy skips; the paged rows xfail: no FMHA v2 backend "
-        "(API limit), and the fp8 rows also need fp8 q with an output dtype of its "
-        "own; non-paged layout rows skip (out of scope)",
+        "(API limit), and the fp8 rows also need an fp8 q on SM90 / SM12x, which no "
+        "backend declares; non-paged layout rows skip (out of scope)",
     ),
     (
         "tests/attention/test_fmha_v2_prefill.py::test_trtllm_fmha_v2_prefill_non_interleaved_kv",
@@ -105,8 +105,9 @@ LEGACY_MAP = [
         ["test_trtllm_fmha_v2_prefill_skip_softmax"],
         "unsupported-by-design",
         "same grid, ids and legacy skips; the paged rows xfail: no FMHA v2 backend and "
-        "no skip-softmax threshold (API limits; the fp8 rows also need fp8 q with "
-        "a bf16 output); CONTIGUOUS_Q_KV rows skip (out of scope)",
+        "no skip-softmax threshold (API limits; the fp8 rows also need an fp8 q on "
+        "SM90 / SM12x, which no backend declares); CONTIGUOUS_Q_KV rows skip (out of "
+        "scope)",
     ),
     (
         "tests/attention/test_fmha_v2_prefill.py::test_trtllm_fmha_v2_prefill_attention_sinks",
@@ -135,7 +136,10 @@ NO_BACKEND_XFAIL = (
     "API limit: no PagedAttention backend runs FMHA v2 (trtllm_fmha_v2_prefill), the "
     "legacy subject (the unified backends are fa2, fa3, cudnn, trtllm-gen and cake)"
 )
-FP8_Q = "; fp8 q with an output dtype of its own is not expressible either"
+FP8_Q = (
+    "; no backend declares an fp8 q on SM90 / SM12x either (trtllm-gen's e4m3 "
+    "path is SM100 only)"
+)
 NO_SKIP_SOFTMAX = "; no skip-softmax threshold either"
 NO_CHUNKED = "; no chunked_attention_size either"
 PAGED_LAYOUTS = {"Q_PAGED_KV_NHD": "NHD", "Q_PAGED_KV_HND": "HND"}

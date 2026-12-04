@@ -6,8 +6,8 @@ The legacy file tests the paged mode of the modular cute-dsl prefill kernel
 kernel's ragged mode, mostly bitwise.  No ``PagedAttention`` backend runs that
 kernel (the unified backends are fa2, fa3, cudnn, trtllm-gen and cake), so
 every case is an expected failure naming the missing backend, plus any other
-missing API the case needs (fp8 q, a V cache of another dtype than K, the
-sigmoid / ALiBi variants, non-causal + sliding window, the input NaN scan).
+missing API the case needs (a V cache of another dtype than K, the sigmoid /
+ALiBi variants, non-causal + sliding window, the input NaN scan).
 The legacy gates (CuTe DSL available, SM100a) come first, and the grids are
 the legacy grids, so the node ids equal the legacy ids.
 """
@@ -85,7 +85,9 @@ LEGACY_MAP = [
         "tests/attention/test_modular_fmha_prefill_paged.py::test_paged_wrapper_fp8_bitwise_vs_ragged_wrapper",
         ["test_paged_wrapper_fp8_bitwise_vs_ragged_wrapper"],
         "unsupported-by-design",
-        "xfail: no modular cute-dsl backend and no fp8 q (API limits)",
+        "xfail: no modular cute-dsl backend (API limit); an fp8 q / KV is declared "
+        "for trtllm-gen, but the subject is the modular kernel's paged mode against "
+        "its ragged mode",
     ),
     (
         "tests/attention/test_modular_fmha_prefill_paged.py::test_paged_wrapper_mixed_v_dtype_bitwise_vs_ragged",
@@ -210,7 +212,8 @@ def test_paged_wrapper_lse():
 def test_paged_wrapper_fp8_bitwise_vs_ragged_wrapper(page_size):
     _skip_unless_sm100()
     pytest.xfail(
-        NO_BACKEND_XFAIL + "; fp8 q (with a bf16 output) is not declared either"
+        NO_BACKEND_XFAIL + "; an fp8 q / KV is declared for trtllm-gen, but the "
+        "subject is the modular kernel's paged mode against its ragged mode"
     )
 
 

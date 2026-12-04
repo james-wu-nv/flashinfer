@@ -1030,7 +1030,7 @@ def test_tc09_run_rejections_before_launch(backend):
         (
             "out_wrong_dtype",
             dict(out=torch.empty(total, h, d, dtype=torch.float32, device=dev)),
-            "out must match q dtype",
+            "out must have the planned output dtype",
         ),
         (
             "lse_wrong_dtype",

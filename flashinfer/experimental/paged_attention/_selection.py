@@ -29,6 +29,7 @@ from ._contracts import (
     _expect_split_kv_control,
     _expect_window_left,
     _normalize_logits_soft_cap,
+    _normalize_output_dtype,
     resolve_config_key,
 )
 
@@ -198,6 +199,7 @@ def resolve_paged_attention(
     head_dim_vo: Optional[int] = None,
     q_data_type: torch.dtype,
     kv_data_type: Optional[torch.dtype] = None,
+    output_dtype: Optional[torch.dtype] = None,
     page_size: int,
     kv_layout: str,
     causal: bool,
@@ -218,6 +220,11 @@ def resolve_paged_attention(
     The result is pinned to ``device`` (or to the current CUDA device when
     neither ``device`` nor ``cc_major`` is given); with only ``cc_major`` it
     is pinned to that compute-capability major and to no device.
+
+    ``output_dtype`` is the dtype the plans will write (``None`` = q's own;
+    an fp8 ``q_data_type`` needs it named).  The backends that run the
+    (q, KV, output) dtype triple stay candidates; the others are excluded
+    with the reason.
 
     The feature arguments carry plan()'s names: ``lse_mode`` (only whether
     an LSE is requested is pinned and capability-checked; the base excludes
@@ -244,6 +251,7 @@ def resolve_paged_attention(
         head_dim_vo = head_dim_qk
     if kv_data_type is None:
         kv_data_type = q_data_type
+    output_dtype = _normalize_output_dtype(q_data_type, output_dtype)
     dev, cc_major, cc_minor, device_index = _bind_device(device, cc_major)
     _expect_heads(num_qo_heads, num_kv_heads)
     _expect_head_dims(head_dim_qk, head_dim_vo)
@@ -284,6 +292,7 @@ def resolve_paged_attention(
             cc_major=cc_major,
             q_data_type=q_data_type,
             kv_data_type=kv_data_type,
+            output_dtype=output_dtype,
             head_dim_qk=head_dim_qk,
             head_dim_vo=head_dim_vo,
             page_size=page_size,
@@ -324,6 +333,7 @@ def resolve_paged_attention(
             head_dim_vo,
             q_data_type,
             kv_data_type,
+            output_dtype,
             page_size,
             kv_layout,
             causal,

@@ -56,6 +56,7 @@ from ._contracts import (
     _expect_split_kv_control,
     _expect_window_left,
     _normalize_logits_soft_cap,
+    _normalize_output_dtype,
     config_key_drift,
     resolve_config_key,
 )
@@ -98,6 +99,7 @@ def workspace_requirements(
     head_dim_vo: Optional[int] = None,
     q_data_type: torch.dtype,
     kv_data_type: Optional[torch.dtype] = None,
+    output_dtype: Optional[torch.dtype] = None,
     kv_layout: str,
     causal: bool,
     lse_mode: Optional[str] = None,
@@ -152,6 +154,7 @@ def workspace_requirements(
             head_dim_vo=head_dim_vo,
             q_data_type=q_data_type,
             kv_data_type=kv_data_type,
+            output_dtype=output_dtype,
             page_size=capacity.page_size,
             kv_layout=kv_layout,
             causal=causal,
@@ -386,6 +389,7 @@ class PagedAttentionController:
         head_dim_vo: Optional[int] = None,
         q_data_type: torch.dtype,
         kv_data_type: Optional[torch.dtype] = None,
+        output_dtype: Optional[torch.dtype] = None,
         kv_layout: str,
         causal: bool,
         window_left: int = -1,
@@ -410,6 +414,7 @@ class PagedAttentionController:
         )
         head_dim_vo = head_dim_vo if head_dim_vo is not None else head_dim_qk
         kv_data_type = kv_data_type if kv_data_type is not None else q_data_type
+        output_dtype = _normalize_output_dtype(q_data_type, output_dtype)
         # here, not only in resolve_paged_attention(): a pinned Resolution is
         # not re-resolved, and its config key compares with ``==``
         _expect_heads(num_qo_heads, num_kv_heads)
@@ -450,6 +455,7 @@ class PagedAttentionController:
                 head_dim_vo,
                 q_data_type,
                 kv_data_type,
+                output_dtype,
                 metadata.page_size,
                 kv_layout,
                 causal,
@@ -481,6 +487,7 @@ class PagedAttentionController:
                 head_dim_vo=head_dim_vo,
                 q_data_type=q_data_type,
                 kv_data_type=kv_data_type,
+                output_dtype=output_dtype,
                 page_size=metadata.page_size,
                 kv_layout=kv_layout,
                 causal=causal,
@@ -663,6 +670,7 @@ class PagedAttentionController:
                 head_dim_vo=head_dim_vo,
                 q_data_type=q_data_type,
                 kv_data_type=kv_data_type,
+                output_dtype=output_dtype,
                 causal=causal,
                 window_left=window_left,
                 kv_layout=kv_layout,
@@ -841,6 +849,7 @@ class PagedAttentionController:
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         sm_scale: Optional[float] = None,
+        q_scale: Optional[float] = None,
         k_scale: Optional[float] = None,
         v_scale: Optional[float] = None,
         sinks: Optional[torch.Tensor] = None,
@@ -1032,10 +1041,11 @@ class PagedAttentionController:
                 and out.is_contiguous(),
                 "out must be contiguous (total_q_tokens, num_qo_heads, head_dim_vo)",
             )
-            if out.dtype != m.q_data_type:
+            if out.dtype != m.output_dtype:
                 raise ValueError(
-                    f"out must match q dtype {m.q_data_type}, got {out.dtype} — "
-                    "allocate with torch.empty(..., dtype=q.dtype, device=q.device)"
+                    f"out must have the planned output dtype {m.output_dtype}, got "
+                    f"{out.dtype} — allocate with torch.empty(..., "
+                    f"dtype={m.output_dtype}, device=q.device)"
                 )
         if lse is not None:
             _expect(
@@ -1073,6 +1083,16 @@ class PagedAttentionController:
                 f"{nm} must be a positive finite host float (K / V are scaled by "
                 f"it: dequant for an fp8 cache, a multiplier otherwise), got {sc!r}",
             )
+        if q_scale is not None:
+            _expect(
+                isinstance(q_scale, float) and math.isfinite(q_scale) and q_scale > 0,
+                "q_scale must be a positive finite host float (q is scaled by it: "
+                f"dequant for an fp8 query, a multiplier otherwise), got {q_scale!r}",
+            )
+            # q * q_scale scales every logit by q_scale, exactly as a scaled
+            # softmax scale does, so every backend takes it through sm_scale
+            # (the LSE, a soft cap and the sinks then see the scaled logits)
+            sm_scale = sm_scale * q_scale
         if m.use_sinks:
             _expect(
                 sinks is not None,

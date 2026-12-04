@@ -112,12 +112,17 @@ argument reference.
   (`window_left`, `logits_soft_cap`, `custom_mask`, `use_sinks`,
   `fixed_split_size` / `disable_split_kv`), each capability-checked so
   `backend="auto"` excludes a backend that cannot apply one instead of
-  dropping it.
+  dropping it. A fp16 / bf16 query writes its own dtype; an fp8 e4m3 query
+  over an e4m3 KV cache (trtllm-gen only) has no default output, so the
+  plan names `output_dtype` (bf16, fp16 or e4m3).
 - **Run.** `run()` takes the per-layer `sm_scale`, the `sinks` tensor when
-  planned, and the per-tensor `k_scale` / `v_scale` (dequantization scales of
+  planned, the per-tensor `q_scale` (the dequantization scale of an fp8
+  query, a multiplier of a 16-bit one; folded into the softmax scale on every
+  backend) and the per-tensor `k_scale` / `v_scale` (dequantization scales of
   an fp8 e4m3 / e5m2 KV cache, plain multipliers of a fp16 / bf16 one;
   `k_scale` folds into the softmax scale, `v_scale` into the output, on every
-  backend).
+  backend). For an fp8 output the caller folds the output's quantization
+  scale into `v_scale` (`v_scale / o_scale`, the legacy `bmm2_scale`).
 - **Explain.** `explain()` returns the chosen backend, the candidates in the
   order the last plan walked them, every candidate tried at plan time and the
   resolve-time exclusion reasons.

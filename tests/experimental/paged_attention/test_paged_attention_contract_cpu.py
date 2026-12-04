@@ -99,6 +99,7 @@ KEY_KW = dict(
     head_dim_vo=128,
     q_data_type=torch.bfloat16,
     kv_data_type=torch.bfloat16,
+    output_dtype=torch.bfloat16,
     page_size=16,
     kv_layout="HND",
     causal=True,
@@ -122,6 +123,7 @@ KEY_DRIFT = dict(
     head_dim_vo=64,
     q_data_type=torch.float16,
     kv_data_type=torch.float8_e4m3fn,
+    output_dtype=torch.float8_e4m3fn,
     page_size=32,
     kv_layout="NHD",
     causal=False,
@@ -151,6 +153,7 @@ def test_resolve_config_key_layout_is_pinned():
         128,
         "torch.bfloat16",
         "torch.bfloat16",
+        "torch.bfloat16",  # output_dtype
         16,
         "HND",
         True,
@@ -328,6 +331,7 @@ def test_resolution_is_frozen_and_config_matches_key(no_probes):
         128,
         torch.bfloat16,
         torch.bfloat16,
+        torch.bfloat16,  # output_dtype: q's own
         16,
         "HND",
         True,
@@ -513,6 +517,91 @@ def _capability_rows():
             dict(q_data_type=torch.float8_e4m3fn, kv_data_type=torch.float8_e4m3fn),
             "unsupported q dtype",
         ),
+        # fp8 query: declared per backend as (q, kv, output) triples, for
+        # trtllm-gen alone, with an e4m3 KV cache and a bf16, fp16 or e4m3
+        # output; every other backend excludes the q dtype first
+        *[
+            (
+                "trtllm-gen",
+                f"fp8-q-out-{str(out).split('.')[-1]}",
+                dict(
+                    q_data_type=torch.float8_e4m3fn,
+                    kv_data_type=torch.float8_e4m3fn,
+                    output_dtype=out,
+                ),
+                None,
+            )
+            for out in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+        ],
+        *[
+            (
+                "trtllm-gen",
+                f"fp8-q-{label}",
+                dict(
+                    q_data_type=torch.float8_e4m3fn,
+                    kv_data_type=kv,
+                    output_dtype=out,
+                ),
+                "unsupported (q, kv, output) dtypes",
+            )
+            for label, kv, out in (
+                ("out-e5m2", torch.float8_e4m3fn, torch.float8_e5m2),
+                ("out-fp32", torch.float8_e4m3fn, torch.float32),
+                ("kv-e5m2", torch.float8_e5m2, torch.bfloat16),
+                ("kv-bf16", torch.bfloat16, torch.bfloat16),
+                ("kv-fp16", torch.float16, torch.bfloat16),
+            )
+        ],
+        (
+            "trtllm-gen",
+            "fp8-q-no-output",
+            dict(
+                q_data_type=torch.float8_e4m3fn,
+                kv_data_type=torch.float8_e4m3fn,
+            ),
+            "explicit output_dtype",
+        ),
+        (
+            "trtllm-gen",
+            "fp8-q-e5m2",
+            dict(
+                q_data_type=torch.float8_e5m2,
+                kv_data_type=torch.float8_e5m2,
+                output_dtype=torch.bfloat16,
+            ),
+            "unsupported q dtype",
+        ),
+        *[
+            (
+                name,
+                "fp8-q-out-bf16",
+                dict(
+                    q_data_type=torch.float8_e4m3fn,
+                    kv_data_type=torch.float8_e4m3fn,
+                    output_dtype=torch.bfloat16,
+                ),
+                "unsupported q dtype",
+            )
+            for name in ("fa2", "fa3", "cake")
+        ],
+        # a 16-bit query is written in its own dtype
+        *[
+            (name, "out-fp16-for-bf16-q", dict(output_dtype=torch.float16), "output")
+            for name in CAPABILITIES
+        ],
+        *[
+            (
+                name,
+                "out-fp8-for-bf16-q",
+                dict(output_dtype=torch.float8_e4m3fn),
+                "output",
+            )
+            for name in CAPABILITIES
+        ],
+        *[
+            (name, "out-bf16-for-bf16-q", dict(output_dtype=torch.bfloat16), None)
+            for name in CAPABILITIES
+        ],
         ("trtllm-gen", "cc9", dict(cc_major=9), "compute capability"),
         ("trtllm-gen", "page8", dict(page_size=8), "unsupported page_size"),
         ("trtllm-gen", "page32", dict(page_size=32), None),
@@ -689,11 +778,70 @@ def test_probes_run_only_for_capability_admitted_backends(monkeypatch):
         (dict(disable_split_kv=1), "disable_split_kv must be a bool"),
         (dict(disable_split_kv=None), "disable_split_kv must be a bool"),
         (dict(fixed_split_size=16, disable_split_kv=True), "the two contradict"),
+        (
+            dict(
+                q_data_type=torch.float8_e4m3fn,
+                kv_data_type=torch.float8_e4m3fn,
+            ),
+            "explicit output_dtype",
+        ),
+        (
+            dict(
+                q_data_type=torch.float8_e4m3fn,
+                kv_data_type=torch.float8_e4m3fn,
+                output_dtype="bfloat16",
+            ),
+            "output_dtype must be a torch.dtype",
+        ),
+        (dict(output_dtype="bfloat16"), "output_dtype must be a torch.dtype"),
     ],
 )
 def test_resolve_rejects_contract_violations_before_capabilities(no_probes, kw, match):
     with pytest.raises(ValueError, match=match):
         _resolve(10, **kw)
+
+
+@pytest.mark.parametrize(
+    "output_dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn]
+)
+def test_fp8_query_auto_resolves_to_trtllm_gen_on_cpu(no_probes, output_dtype):
+    """On SM100, backend='auto' with an e4m3 query / KV cache and any declared
+    output_dtype resolves to trtllm-gen alone, excludes the rest on q dtype,
+    and pins output_dtype in the Resolution."""
+    res = _resolve(
+        10,
+        q_data_type=torch.float8_e4m3fn,
+        kv_data_type=torch.float8_e4m3fn,
+        output_dtype=output_dtype,
+    )
+    assert res.backends == ("trtllm-gen",)
+    assert "compute capability" in res.excluded["fa3"]
+    for other in ("fa2", "cudnn", "cake"):
+        assert "unsupported q dtype" in res.excluded[other]
+    assert f"output_dtype: {str(output_dtype)!r}" in res.explain()
+
+
+@pytest.mark.parametrize(
+    "kv_dtype,output_dtype",
+    [
+        (torch.float8_e4m3fn, torch.float8_e5m2),
+        (torch.float8_e4m3fn, torch.float32),
+        (torch.float8_e5m2, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_fp8_query_undeclared_triple_fails_resolve_on_cpu(
+    no_probes, kv_dtype, output_dtype
+):
+    with pytest.raises(
+        ValueError, match="no runnable backend.*unsupported \\(q, kv, output\\) dtypes"
+    ):
+        _resolve(
+            10,
+            q_data_type=torch.float8_e4m3fn,
+            kv_data_type=kv_dtype,
+            output_dtype=output_dtype,
+        )
 
 
 @pytest.mark.parametrize("cc_major", [8, 9, 10, 12])

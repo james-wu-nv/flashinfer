@@ -94,9 +94,15 @@ class PagedAttentionCapabilities:
     # such context kernel; irrelevant where either axis is already False)
     supports_window_noncausal: bool = True
     # KV-cache dtypes; fp8 entries (e4m3 / e5m2) mean "fp8 KV with a fp16/bf16
-    # q", dequantized by the per-tensor k_scale/v_scale of run().  fp8 q is a
-    # separate, undeclared axis.
+    # q", dequantized by the per-tensor k_scale/v_scale of run().  An fp8 q is
+    # not described by ``kv_dtypes`` and the q / kv pair rule: it is declared
+    # by ``fp8_q_triples`` below, per backend.
     kv_dtypes: frozenset = frozenset({torch.float16, torch.bfloat16})
+    # (q, kv, output) dtype triples of an fp8 query, each one a kernel the
+    # backend ships and the conformance suite runs.  Empty = no fp8 q.  The
+    # output of a 16-bit q is always q's own dtype; an fp8 q has no default,
+    # so the triple is explicit (``output_dtype`` of plan()).
+    fp8_q_triples: frozenset = frozenset()
     # True if the backend consumes the dense block table (derivation from the
     # flat-indices input form is forbidden below page_size 8 — table blowup)
     needs_dense: bool = False
@@ -127,6 +133,7 @@ class PagedAttentionCapabilities:
         cc_major: int,
         q_data_type: torch.dtype,
         kv_data_type: torch.dtype,
+        output_dtype: Optional[torch.dtype] = None,
         head_dim_qk: int,
         head_dim_vo: int,
         page_size: int,
@@ -140,17 +147,40 @@ class PagedAttentionCapabilities:
         use_sinks: bool = False,
         split_kv_control: bool = False,
     ) -> Optional[str]:
-        """Return None if runnable, else the exclusion reason (for explain())."""
+        """Return None if runnable, else the exclusion reason (for explain()).
+
+        ``output_dtype`` is the output the plans will write: ``None`` means
+        q's own dtype for a 16-bit q; an fp8 q has no default and must name
+        it."""
         if cc_major not in self.cc_majors:
             return f"unsupported compute capability sm_{cc_major}x"
         if q_data_type not in self.q_dtypes:
             return f"unsupported q dtype {q_data_type}"
-        if kv_data_type not in self.kv_dtypes:
-            return f"unsupported kv dtype {kv_data_type}"
-        if kv_data_type != q_data_type and not (
-            _is_fp8(kv_data_type) and q_data_type in (torch.float16, torch.bfloat16)
-        ):
-            return f"unsupported q/kv dtype pair ({q_data_type}, {kv_data_type})"
+        if _is_fp8(q_data_type):
+            if output_dtype is None:
+                return (
+                    f"a {q_data_type} query needs an explicit output_dtype "
+                    "(no default output)"
+                )
+            if (q_data_type, kv_data_type, output_dtype) not in self.fp8_q_triples:
+                return (
+                    "unsupported (q, kv, output) dtypes "
+                    f"({q_data_type}, {kv_data_type}, {output_dtype})"
+                )
+        else:
+            if output_dtype is None:
+                output_dtype = q_data_type
+            if kv_data_type not in self.kv_dtypes:
+                return f"unsupported kv dtype {kv_data_type}"
+            if kv_data_type != q_data_type and not (
+                _is_fp8(kv_data_type) and q_data_type in (torch.float16, torch.bfloat16)
+            ):
+                return f"unsupported q/kv dtype pair ({q_data_type}, {kv_data_type})"
+            if output_dtype != q_data_type:
+                return (
+                    f"unsupported output dtype {output_dtype} (a {q_data_type} "
+                    "query is written in its own dtype)"
+                )
         if (head_dim_qk, head_dim_vo) not in self.head_dims:
             return f"unsupported head dims ({head_dim_qk}, {head_dim_vo})"
         if self.page_sizes is not None and page_size not in self.page_sizes:
@@ -347,7 +377,20 @@ CAPABILITIES: Dict[str, PagedAttentionCapabilities] = {
     "trtllm-gen": PagedAttentionCapabilities(
         name="trtllm-gen",
         cc_majors=frozenset({10}),
-        q_dtypes=_F16,
+        # fp8 q (e4m3) with an e4m3 KV cache and a bf16, fp16 or e4m3 output
+        # (``fp8_q_triples``): the legacy context kernel's fp8 rows
+        # (tests/attention/test_trtllm_gen_attention_prefill.py), run through
+        # the unified API against the oracle on the dequantized q / K / V
+        # (tests/experimental/paged_attention/test_paged_attention_fp8_query.py).
+        # The fp8 kernel multiplies in fp8, so its error is the legacy
+        # tolerance (rtol 4e-2 / atol 6e-2 for a 16-bit output, 5e-2 / 7e-2
+        # for fp8), not the 16-bit one.  e5m2 and a 16-bit KV cache under an
+        # fp8 q have no declared kernel.
+        q_dtypes=_F16 | frozenset({torch.float8_e4m3fn}),
+        fp8_q_triples=frozenset(
+            (torch.float8_e4m3fn, torch.float8_e4m3fn, out)
+            for out in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
+        ),
         # (64, 64): the legacy sink context suite
         # (tests/attention/test_attention_sink_blackwell.py) passes every D64
         # point on B200, and the unified conversion runs the same fixtures on

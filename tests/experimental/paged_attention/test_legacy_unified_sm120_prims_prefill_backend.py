@@ -4,9 +4,10 @@ The legacy subject is the ``cute-dsl-prims`` backend of the paged prefill
 wrapper (the SM120 CuTe-DSL FP8 FMHA; SM120 only, nvidia-cutlass-dsl >=
 4.7.0).  Every paged legacy case is an fp8 e4m3 q / K / V problem at head_dim
 32 with an output dtype of its own.  No ``PagedAttention`` backend runs that
-kernel, fp8 q and head_dim 32 are not declared on any backend, and the output
-is written in q's dtype, so every case is an expected failure naming those
-API limits, plus the backend-specific contract a case checks (compiling
+kernel, no backend declares an fp8 q on SM120 (trtllm-gen's e4m3 path, with
+its ``output_dtype``, is SM100 only) and none declares head_dim 32, so every
+case is an expected failure naming those API limits, plus the
+backend-specific contract a case checks (compiling
 before CUDA-graph capture, the option rejections, PDL).  The legacy gate is
 mirrored, so on B200 every case skips like the legacy.
 
@@ -34,8 +35,8 @@ LEGACY_MAP = [
         "tests/attention/test_sm120_prims_prefill_backend.py::test_paged_public_wrapper",
         ["test_paged_public_wrapper"],
         "unsupported-by-design",
-        "xfail after the legacy SM120 gate: no cute-dsl-prims backend, no fp8 q, no "
-        "head_dim 32, no output dtype (API limits)",
+        "xfail after the legacy SM120 gate: no cute-dsl-prims backend, no fp8 q on "
+        "SM120, no head_dim 32 (API limits)",
     ),
     (
         "tests/attention/test_sm120_prims_prefill_backend.py::test_cuda_graph_reads_updated_caller_block_table",
@@ -68,9 +69,8 @@ LEGACY_MAP = [
 
 NO_BACKEND_XFAIL = (
     "API limit: no PagedAttention backend runs the cute-dsl-prims SM120 FP8 FMHA, "
-    "the legacy subject; fp8 q and head dims (32, 32) are not declared on any "
-    "backend, and run() writes the output in q's dtype (the legacy writes fp16 / "
-    "bf16 from fp8 q)"
+    "the legacy subject; no backend declares an fp8 q on SM120 (trtllm-gen's e4m3 "
+    "path is SM100 only) or head dims (32, 32) either"
 )
 
 

@@ -160,8 +160,8 @@ LEGACY_MAP = [
         "native-only",
         "Cake context-route / JIT-member selection contract (backend-private; the "
         "unified layer only calls "
-        "trtllm_batch_context_with_kv_cache(backend='cake')); fp8 q is rejected "
-        "by the unified API",
+        "trtllm_batch_context_with_kv_cache(backend='cake')); fp8 q is not "
+        "declared for cake",
     ),
     (
         "tests/attention/test_cake_fmha.py::test_cake_fmha_context_nvfp4_jit_selects_fused_member",
@@ -478,6 +478,7 @@ def test_cake_context_fp8_nhd_device_scale_skip_matches_reference() -> None:
             head_dim_qk=128,
             q_data_type=torch.float8_e4m3fn,
             kv_data_type=torch.float8_e4m3fn,
+            output_dtype=torch.float8_e4m3fn,
             page_size=64,
             kv_layout="NHD",
             causal=True,
@@ -486,6 +487,7 @@ def test_cake_context_fp8_nhd_device_scale_skip_matches_reference() -> None:
     except ValueError as e:
         pytest.skip(f"cake not runnable here: {e}")
     raise AssertionError(
-        "cake now declares fp8 q: port the legacy fp8 fixture (q_scale folded into "
-        "sm_scale, 1 / o_scale into v_scale, host scales, no skip-softmax)"
+        "cake now declares fp8 q: port the legacy fp8 fixture (run(q_scale=), "
+        "output_dtype=torch.float8_e4m3fn with 1 / o_scale folded into v_scale, host "
+        "scales, no skip-softmax)"
     )

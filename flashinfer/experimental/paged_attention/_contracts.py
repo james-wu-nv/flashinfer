@@ -14,7 +14,7 @@ from typing import Any, Dict, FrozenSet, Optional, Tuple
 
 import torch
 
-from ._backends._capabilities import MIN_DENSE_PAGE_SIZE
+from ._backends._capabilities import MIN_DENSE_PAGE_SIZE, _is_fp8
 
 LSE_MODES = ("none", "base2", "basee")
 LN2 = math.log(2.0)
@@ -85,6 +85,29 @@ def _normalize_logits_soft_cap(logits_soft_cap: Optional[float]) -> Optional[flo
         f"(cap * tanh(score / cap)), got {logits_soft_cap!r}",
     )
     return float(logits_soft_cap) if logits_soft_cap > 0 else None
+
+
+def _normalize_output_dtype(
+    q_data_type: torch.dtype, output_dtype: Optional[torch.dtype]
+) -> torch.dtype:
+    """The dtype ``run()`` writes: ``None`` means q's own dtype, the only
+    output of a 16-bit q.  An fp8 q has no default -- its output is a bf16 or
+    fp16 tensor, or fp8 with the output's quantization scale folded into
+    ``run(v_scale=)`` -- so the plan names it."""
+    if output_dtype is None:
+        _expect(
+            not _is_fp8(q_data_type),
+            f"a {q_data_type} query needs an explicit output_dtype "
+            "(torch.bfloat16, torch.float16 or the query's own fp8 dtype): an "
+            "fp8 query has no default output",
+        )
+        return q_data_type
+    _expect(
+        isinstance(output_dtype, torch.dtype),
+        f"output_dtype must be a torch.dtype or None (q's own dtype), got "
+        f"{output_dtype!r}",
+    )
+    return output_dtype
 
 
 def _expect_split_kv_control(
@@ -170,6 +193,7 @@ def resolve_config_key(
     head_dim_vo,
     q_data_type,
     kv_data_type,
+    output_dtype,
     page_size,
     kv_layout,
     causal,
@@ -188,6 +212,8 @@ def resolve_config_key(
 ) -> Tuple:
     """The observational config a Resolution is pinned to (drift detection).
 
+    ``output_dtype`` is the normalized dtype of the output (q's own dtype
+    when the caller gave none), pinned like the two input dtypes.
     ``need_lse`` is ``lse_mode != "none"``: the key pins whether an LSE is
     requested, not its base (every backend delivers either base).
     ``logits_soft_cap`` (normalized value or None), ``use_custom_mask`` and
@@ -217,6 +243,7 @@ def resolve_config_key(
         head_dim_vo,
         str(q_data_type),
         str(kv_data_type),
+        str(output_dtype),
         page_size,
         kv_layout,
         causal,
@@ -245,6 +272,7 @@ _CONFIG_KEY_NAMES = (
     "head_dim_vo",
     "q_data_type",
     "kv_data_type",
+    "output_dtype",
     "page_size",
     "kv_layout",
     "causal",
@@ -659,6 +687,9 @@ class PlanMetadata:
     head_dim_vo: int
     q_data_type: torch.dtype
     kv_data_type: torch.dtype
+    # the dtype of the output ``run()`` writes: q's own for a 16-bit q, the
+    # caller's choice for an fp8 q
+    output_dtype: torch.dtype
     causal: bool
     window_left: int
     kv_layout: str
@@ -709,5 +740,6 @@ __all__ = [
     "_expect_pinned_device",
     "_expect_split_kv_control",
     "_normalize_logits_soft_cap",
+    "_normalize_output_dtype",
     "resolve_config_key",
 ]

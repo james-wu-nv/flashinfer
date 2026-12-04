@@ -131,7 +131,8 @@ eagerly from `flashinfer/_paged_attention.py` and exposes the value types
 resolve_paged_attention(
     *, device=None, cc_major=None,
     num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo=None,
-    q_data_type, kv_data_type=None, page_size, kv_layout, causal,
+    q_data_type, kv_data_type=None, output_dtype=None,
+    page_size, kv_layout, causal,
     lse_mode="none", window_left=-1,
     kv_input_form="block_tables",
     logits_soft_cap=None, use_custom_mask=False, use_sinks=False,
@@ -182,12 +183,12 @@ plans over one batch derive once.
 ```python
 PagedAttention(workspace_buffer, *, graph_capacity=None, use_cuda_graph=False)
 .plan(metadata, *, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo=None,
-      q_data_type, kv_data_type=None, kv_layout, causal, window_left=-1,
-      lse_mode="none", logits_soft_cap=None, custom_mask=None,
+      q_data_type, kv_data_type=None, output_dtype=None, kv_layout, causal,
+      window_left=-1, lse_mode="none", logits_soft_cap=None, custom_mask=None,
       use_sinks=False, fixed_split_size=None, disable_split_kv=False,
       backend="auto", avoid_shape_builds=False) -> PagedAttention
 .run(q, kv_cache, *, out=None, lse=None, sm_scale=None,
-     k_scale=None, v_scale=None, sinks=None) -> (out, lse)
+     q_scale=None, k_scale=None, v_scale=None, sinks=None) -> (out, lse)
 .explain() -> str
 .backend -> Optional[str]
 .device -> torch.device
@@ -415,7 +416,8 @@ flashinfer/
 `plan()` runs these phases (`_controller.PagedAttentionController.plan`):
 
 1. Validate the metadata object and its device, normalize `head_dim_vo`,
-   `kv_data_type`, `logits_soft_cap`, check the head counts and head dims,
+   `kv_data_type`, `output_dtype` (q's own when omitted; an fp8 q has no
+   default), `logits_soft_cap`, check the head counts and head dims,
    `kv_layout`, `window_left`, `lse_mode`, the custom mask, and the causal
    envelope when `causal=True`. The head counts and the head dims get one
    check each (`_expect_heads`: positive host ints, `num_qo_heads` divisible
@@ -635,7 +637,8 @@ which backend a plan tries first.
 ### Capability axes
 
 `PagedAttentionCapabilities` (`_backends/_capabilities.py`) declares per
-backend: `cc_majors`, `q_dtypes`, `kv_dtypes`, `head_dims` (pairs),
+backend: `cc_majors`, `q_dtypes`, `kv_dtypes`, `fp8_q_triples` (the (q, KV,
+output) dtypes of an fp8 query), `head_dims` (pairs),
 `page_sizes` (`None` = any at or above the global floor), `kv_layouts`,
 `supports_lse`, `supports_noncausal`, `supports_window`,
 `supports_window_noncausal`, `sinks_head_dims`, `requires_contiguous_q`, `needs_dense`,
@@ -644,21 +647,23 @@ backend: `cc_majors`, `q_dtypes`, `kv_dtypes`, `head_dims` (pairs),
 honesty: an admitted configuration is one the conformance matrix and fuzzer
 exercise on hardware.
 
-| backend | cc | head dims | page sizes | layouts | noncausal | window | window + noncausal | contiguous q | kv dtypes | dense table | soft cap | custom mask | sinks | split-KV control |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| fa2 | 8, 9, 10, 12 | 64, 128, 256, 512 | any | HND, NHD | yes | yes | no | no | f16/bf16, fp8 e4m3 / e5m2 | no | yes | yes | yes | yes |
-| fa3 | 9 | 64, 128, 256 | any | HND, NHD | yes | yes | no | no | f16/bf16 | no | yes | no | yes | no |
-| cudnn | 8, 9, 10, 12 | 128, (192, 128) | any | HND, NHD | yes | no | n/a | no | f16/bf16 | yes | no | no | no | no |
-| trtllm-gen | 10 | 64, 128 | 16, 32, 64, 128, 256, 512, 1024 | HND, NHD | yes | yes | no | no | f16/bf16 | yes | no | no | yes | no |
-| cake | 10 | 128 | 16, 32, 64, 128, 256, 512, 1024 | HND, NHD | yes | yes | no | no | f16/bf16 | yes | no | no | yes | no |
+| backend | cc | head dims | page sizes | layouts | noncausal | window | window + noncausal | contiguous q | kv dtypes | fp8 q (KV; output) | dense table | soft cap | custom mask | sinks | split-KV control |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| fa2 | 8, 9, 10, 12 | 64, 128, 256, 512 | any | HND, NHD | yes | yes | no | no | f16/bf16, fp8 e4m3 / e5m2 | no | no | yes | yes | yes | yes |
+| fa3 | 9 | 64, 128, 256 | any | HND, NHD | yes | yes | no | no | f16/bf16 | no | no | yes | no | yes | no |
+| cudnn | 8, 9, 10, 12 | 128, (192, 128) | any | HND, NHD | yes | no | n/a | no | f16/bf16 | no | yes | no | no | no | no |
+| trtllm-gen | 10 | 64, 128 | 16, 32, 64, 128, 256, 512, 1024 | HND, NHD | yes | yes | no | no | f16/bf16 | e4m3 (e4m3; bf16, fp16 or e4m3) | yes | no | no | yes | no |
+| cake | 10 | 128 | 16, 32, 64, 128, 256, 512, 1024 | HND, NHD | yes | yes | no | no | f16/bf16 | no | yes | no | no | yes | no |
 
 No backend declares `requires_contiguous_q`. `q` reaches the library only at
 `run()`, after `plan()` has ranked the candidates, so the ranking cannot
 route around a backend that needs a packed `q`: an auto candidate must
 declare `False`.
 
-`rejection_reason()` checks, in order: compute capability, q dtype, kv dtype,
-the q/kv pair (only an fp8 KV with an f16/bf16 q may differ), head dims, page
+`rejection_reason()` checks, in order: compute capability, q dtype, then for
+an fp8 q the (q, KV, output) triple against `fp8_q_triples` and otherwise
+the kv dtype, the q/kv pair (only an fp8 KV with an f16/bf16 q may differ)
+and the output dtype (q's own), then head dims, page
 size, layout, non-causal, LSE, window, window with non-causal, soft cap,
 custom mask, sinks, the split-KV control, and finally whether a dense-reading
 backend would have to derive its table from flat page ids below
@@ -1191,11 +1196,16 @@ The controller checks (`_controller.run`):
   pair gets a hint naming the layout. fa3, trtllm-gen and cake read V with
   K's strides and reject a pair whose strides differ; fa2 and cuDNN walk each
   pool by its own strides.
-- `out`: contiguous `(q.shape[0], num_qo_heads, head_dim_vo)` in q's dtype.
+- `out`: contiguous `(q.shape[0], num_qo_heads, head_dim_vo)` in the planned
+  `output_dtype` (q's own unless the plan named another).
 - `lse`: contiguous fp32 `(q.shape[0], num_qo_heads)`; requires
   `lse_mode != "none"`.
 - Every tensor on the instance's device.
 - `sm_scale`: positive finite host float, default `1 / sqrt(head_dim_qk)`.
+- `q_scale`: positive finite host float, the per-tensor scale of `q` (the
+  dequantization scale of an fp8 query, a multiplier of a 16-bit one); the
+  controller folds it into the softmax scale before any backend sees it
+  (see "fp8 query" under Feature axes).
 - `k_scale`, `v_scale`: positive finite host floats, with any `kv_data_type`
   (dequantization scales of an fp8 cache, multipliers of a float cache; see
   "K / V scales" under Feature axes).
@@ -1448,8 +1458,43 @@ time, and frozen by the first graph-mode plan:
   oracle on the dequantized cache, same error magnitude as e4m3; see the
   `_capabilities.py` comment). `k_scale` / `v_scale` are per-tensor host
   floats (`dequant = fp8_value * scale`); omitted scales mean no scaling.
-  fp8 q and nvfp4 are undeclared axes (the legacy wrapper's cuDNN backend
-  takes an fp8 q; known limitation D4).
+  nvfp4 is an undeclared axis.
+- fp8 query: `q_data_type=torch.float8_e4m3fn` over an e4m3 KV cache,
+  declared for trtllm-gen only (`fp8_q_triples`, with a bf16, fp16 or e4m3
+  output): the kernels of the legacy trtllm-gen context test's fp8 rows,
+  measured through this API against the oracle on the dequantized q / K / V
+  at the legacy fp8 tolerances (rtol 4e-2 / atol 6e-2 for a 16-bit output,
+  5e-2 / 7e-2 for an fp8 one) in
+  `tests/experimental/paged_attention/test_paged_attention_fp8_query.py` and the converted legacy test
+  `tests/experimental/paged_attention/test_legacy_unified_trtllm_gen_attention_prefill.py`. An fp8 q has no
+  default output: `plan()`, `resolve_paged_attention()` and
+  `workspace_requirements()` take `output_dtype`, and omitting it with an
+  fp8 q raises `ValueError` (in `workspace_requirements()`, when resolving a
+  backend name / `"auto"` / `"autotune"`; a pinned `Resolution` skips
+  re-resolution), where the MLA wrapper's `output_dtype` and the
+  legacy wrapper's `o_data_type` default to q's dtype. The reason is a
+  caller that ports the legacy call with a 16-bit output: the vLLM port
+  passes its prefill q dtype (fp8 by default over an fp8 KV cache on SM90
+  and the SM100 family), catches the resolve `ValueError` to stay on the
+  legacy path, and gives `run()` the layer's output buffer (the model
+  dtype) and no `q_scale`; a default fp8 output would resolve and then fail
+  at `run()`. A 16-bit q
+  writes its own dtype only (any other `output_dtype` excludes every
+  backend with the reason). `run(q_scale=)` is the legacy paged wrapper's
+  argument (`sm_scale *= q_scale`); the MLA wrapper has no per-tensor q
+  scale (its trtllm-gen backend takes the caller's `bmm1_scale`). The
+  controller folds `q_scale` into the softmax scale for every backend, so
+  the LSE, the soft cap and the sinks see the scaled logits, as with
+  `k_scale`; under a captured graph it is a launch scalar. For an fp8
+  output the caller folds the output's quantization scale into `v_scale`
+  (`v_scale / o_scale`, the legacy `bmm2_scale`), so `out * o_scale` is the
+  attention output: the MLA wrapper's trtllm-gen backend declares no output
+  scale either (`output_scales={"none"}`; its `run(o_scale=)` is
+  CUTLASS-only). `output_dtype` is pinned in a `Resolution` and frozen on a
+  CUDA-graph instance like the input dtypes. An e5m2 q, a 16-bit KV cache
+  under an fp8 q, and an fp8 q on fa2, fa3 or cuDNN are undeclared (the
+  legacy wrapper's fa3 and cuDNN backends take one; known limitation D4 for
+  cuDNN).
 - K / V scales on a fp16 / bf16 cache: the same `run(k_scale=, v_scale=)`
   multiply K and V of a float cache too (the legacy wrapper's
   `test_kv_scale_forwarding_*` semantics), on every backend and with one
@@ -1591,7 +1636,10 @@ raising per backend; its graph lifecycle is uniform across backends
 because the controller, not the backend, owns the reserved storage; and its
 auto policy only orders candidates, with the walk in the controller and the
 order and trace of a plan readable through `explain()`, where the MLA
-wrapper exposes neither.
+wrapper exposes neither. The dtype arguments carry the MLA wrapper's names
+(`q_data_type`, `kv_data_type`, `output_dtype`), with one difference: an
+fp8 `q_data_type` needs `output_dtype` named (see "fp8 query" under Feature
+axes).
 
 ## Known limitations
 
@@ -1622,5 +1670,5 @@ and referred to by id elsewhere.
 | D1 | Head dim 256 on SM100. The legacy wrapper's `auto` also selects cuDNN in a head-dim-256 GQA prefix domain (`flashinfer.prefill._blackwell_paged_gqa_auto_cudnn`: bf16, HND, page size 16, at most four requests of 64 to 1024 query tokens, each over 2048 to 32768 keys and at least four times its query length, GQA groups of 2, 4, 8 or 16, from 16 Mi of work), behind `_cudnn_supports_paged_gqa_auto(256)`, which needs cudnn-frontend 1.33. This API has no cuDNN candidate at head dim 256 (the capability table declares 128 and (192, 128) for cuDNN), so `auto` plans fa2 there. | Not copied: the gate is False on cudnn-frontend 1.32, the stack this API is measured on, and cuDNN at head dim 256 is not verified through this API. `_in_sm100_cudnn_region` answers False at head dim 256. Pinned by `tests/experimental/paged_attention/test_paged_attention_auto_policy.py::test_sm100_head_dim_256_is_not_copied`. |
 | D2 | H100 at head dim 256 (SM90). On "NVIDIA H100 80GB HBM3" (compute capability `(9, 0)`, 132 SMs) the legacy wrapper's `auto` selects cuDNN where its native planner selects fa3 (`flashinfer.prefill._hopper_paged_auto_cudnn`): head dim 256, HND, page size 16, fp16 or bf16 with one dtype for Q, KV and output, causal or non-causal, 1 to 32 requests, 16 to 48 query heads, a longest query of 65 to 16384 tokens and a longest KV of at most 32768 that equal the declared maxes, and at least 2^24 query-key pairs across the query heads. This API keeps the fixed SM90 order (fa3 first, fa2 first up to 64 query tokens) and has no cuDNN candidate at head dim 256. | Not copied: the verification pool has no SM90 device. The legacy admission is tied to that device name and SM count; it selects cuDNN on no other Hopper device. Pinned by `tests/experimental/paged_attention/test_paged_attention_auto_policy.py::test_sm90_head_dim_256_is_not_copied` (candidate set and order only). |
 | D3 | Sliding windows on cuDNN. The cuDNN graph path has a sliding window, and the legacy wrapper's explicit `backend="cudnn"` passes it, non-causal plans included. This API's cuDNN backend declares none (`supports_window=False`): a windowed plan excludes cuDNN at resolve, and non-causal with a window has no backend (M20). `auto` is unaffected: the legacy wrapper's `auto` selects cuDNN only without a window as well. | Not declared: this backend's `plan()` and `run()` pass no window, and windowed cuDNN is not measured through this API. The exclusion is pinned by `tests/experimental/paged_attention/test_paged_attention_contract_cpu.py::test_capability_rejection_reason_matrix` (row `cudnn-window0`). |
-| D4 | fp8 query on cuDNN. The legacy wrapper's explicit `backend="cudnn"` takes an fp8 e4m3 `q` with an fp8 KV cache, a `q_scale` and a bf16 output; its test runs on compute-capability major 10 from cuDNN 9.24. This API declares fp16 / bf16 `q` for every backend, an fp8 KV cache for fa2 only, no `q_scale`, and an output in q's dtype. | Undeclared axis; `tests/experimental/paged_attention/test_legacy_unified_cudnn_prefill.py::test_cudnn_prefill_fp8` records the legacy test as outside the API and fails once the resolver accepts an fp8 `q` on cudnn; `tests/experimental/paged_attention/test_paged_attention_contract_cpu.py::test_capability_rejection_reason_matrix` (row `cudnn-fp8-q`) pins the capability row. |
+| D4 | fp8 query on cuDNN. The legacy wrapper's explicit `backend="cudnn"` takes an fp8 e4m3 `q` with an fp8 KV cache, a `q_scale` and a bf16 output; its test runs on compute-capability major 10 from cuDNN 9.24. This API spells the same call (`output_dtype=torch.bfloat16`, `run(q_scale=)`) but declares the fp8 `q` for trtllm-gen only (an e4m3 KV cache; a bf16, fp16 or e4m3 output); cuDNN declares fp16 / bf16 `q`. | Undeclared on cuDNN; `tests/experimental/paged_attention/test_legacy_unified_cudnn_prefill.py::test_cudnn_prefill_fp8` asks the resolver the legacy call's dtypes on cudnn, records the legacy test as outside the API and fails once the resolver accepts them; `tests/experimental/paged_attention/test_paged_attention_contract_cpu.py::test_capability_rejection_reason_matrix` (row `cudnn-fp8-q`) pins the capability row. |
 | D5 | Bucketed cuDNN declarations. An eager cuDNN plan of this API declares a shape class (`_CudnnBackend._declared_bounds`) on every architecture, also when cuDNN is named. The legacy wrapper buckets only where its `auto` selects cuDNN on compute capability `(10, 0)` or `(10, 3)`, and declares the plan's own maxes on Hopper and for an explicit `backend="cudnn"`. | The classes are measured on SM100 only; on the other architectures they are unmeasured. |

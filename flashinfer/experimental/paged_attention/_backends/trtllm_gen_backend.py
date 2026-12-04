@@ -4,8 +4,12 @@ front door — one class, the product name is the only difference).
 
 Dialect: the unified form natively (this is where the canonical form came
 from); the only derivations are cum_kv_seq_lens and the bmm scale fold
-(bmm1 = sm_scale * k_scale, bmm2 = v_scale; 1.0 for an omitted scale).
-Attention sinks are a native run-time argument.
+(bmm1 = sm_scale * k_scale, bmm2 = v_scale; 1.0 for an omitted scale; the
+controller has already folded ``q_scale`` into ``sm_scale``, so bmm1 is the
+legacy ``q_scale * k_scale * sm_scale``).  An fp8 query writes the planned
+``output_dtype`` (bf16, fp16 or fp8); for an fp8 output the caller folds the
+output's quantization scale into ``v_scale`` (``v_scale / o_scale``, the
+legacy bmm2).  Attention sinks are a native run-time argument.
 
 Buffers: the controller's scratch workspace (the caller's buffer) is
 ordinary softmax-stats/scratch and is the one every backend runs on (the legacy wrapper's trtllm-gen branch uses its
@@ -210,6 +214,7 @@ class _TrtllmGenBackend:
             kv_layout=self._kv_layout,
             causal=meta.causal,
             out=out,
+            out_dtype=meta.output_dtype,
             lse=lse,
             return_lse=meta.need_lse,
             # (num_qo_heads,) fp32; the kernel folds it into the softmax

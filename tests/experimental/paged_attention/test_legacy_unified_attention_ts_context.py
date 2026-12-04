@@ -863,7 +863,15 @@ def test_attention_ts_context_paged_one_shot_exposes_fixed_table_contract() -> N
     } == keyword_only_defaults
 
     run = inspect.signature(PagedAttention.run).parameters
-    run_keyword_only = ("out", "lse", "sm_scale", "k_scale", "v_scale", "sinks")
+    run_keyword_only = (
+        "out",
+        "lse",
+        "sm_scale",
+        "q_scale",
+        "k_scale",
+        "v_scale",
+        "sinks",
+    )
     assert tuple(run) == ("self", "q", "kv_cache", *run_keyword_only)
     assert all(
         run[name].kind is inspect.Parameter.KEYWORD_ONLY and run[name].default is None

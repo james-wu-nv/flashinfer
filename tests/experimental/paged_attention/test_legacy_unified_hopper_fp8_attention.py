@@ -3,9 +3,10 @@
 The three paged legacy functions run the SM90 fp8 fa3 kernel: an fp8 (e4m3 /
 e5m2) QUERY and K/V with per-head or per-tensor scale TENSORS and an fp16
 output, checked by an MSE budget against the fp16 fa3 wrapper.
-``PagedAttention`` cannot express that: fa3 declares fp16 / bf16 q only, the
-output is written in q's dtype, ``run()`` takes no ``q_scale`` and only
-host-float per-tensor ``k_scale`` / ``v_scale``.  So every legacy id is an
+``PagedAttention`` cannot express that: fa3 declares fp16 / bf16 q only (the
+fp8 q of ``PagedAttention`` is trtllm-gen's e4m3 path, an SM100 kernel), and
+``run()`` takes only host-float per-tensor ``q_scale`` / ``k_scale`` /
+``v_scale``, no per-head scale tensors.  So every legacy id is an
 expected failure naming that API limit, after the legacy SM90a skip (so on
 other parts these rows skip like the legacy).
 
@@ -43,8 +44,8 @@ LEGACY_MAP = [
         "tests/attention/test_hopper_fp8_attention.py::test_batch_prefill_paged",
         ["test_batch_prefill_paged"],
         "unsupported-by-design",
-        "same grid and ids; xfail after the legacy SM90a skip: fp8 q with per-head "
-        "scale tensors and an fp16 output has no PagedAttention spelling (API limit)",
+        "same grid and ids; xfail after the legacy SM90a skip: fa3 takes no fp8 q "
+        "and run() no per-head scale tensors (API limit)",
     ),
     (
         "tests/attention/test_hopper_fp8_attention.py::test_batch_prefill_paged_gqa",
@@ -70,10 +71,9 @@ LEGACY_MAP = [
 
 
 FP8_Q_XFAIL = (
-    "API limit: PagedAttention has no fp8-q path: fa3 declares fp16 / bf16 q only, "
-    "run() writes the output in q's dtype (the legacy writes fp16 from fp8 q) and "
-    "takes no q_scale and no per-head scale tensors (host-float per-tensor "
-    "k_scale / v_scale only)"
+    "API limit: fa3 declares fp16 / bf16 q only (the fp8 q of PagedAttention is "
+    "trtllm-gen's e4m3 path, SM100 only), and run() takes host-float per-tensor "
+    "q_scale / k_scale / v_scale, no per-head scale tensors"
 )
 
 

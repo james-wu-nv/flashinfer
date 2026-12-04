@@ -17,11 +17,18 @@ unchanged.  The legacy then runs ``BatchPrefillWithPagedKVCacheWrapper``
 (``backend="trtllm-gen"``) and compares it with the function: a check of two
 legacy APIs against each other, dropped here.
 
+The fp8 rows (an e4m3 q over an e4m3 KV cache, with a bf16, fp16 or e4m3
+output) run as the legacy ones do: the plan names ``output_dtype``,
+``run(q_scale=)`` takes the query's dequantization scale, the output's
+quantization scale is folded into ``v_scale`` (``v_scale / o_scale``, the
+legacy ``bmm2``) and the legacy fp8 tolerances apply.  ``run()`` takes host
+floats, so the scales the legacy fp8 rows pass as device tensors are passed
+as host floats here.
+
 Configurations ``PagedAttention`` cannot express are expected failures that
 name the missing API: skip-softmax, separate K / V page tables, NVFP4 KV,
-NVFP4 output, an output dtype other than q's (fp8 q with a 16-bit output) and
-the SM107 spcompress cubins.  fp8 q and head dims 256 / 512 are not declared
-for trtllm-gen, so the resolver skips those rows.
+NVFP4 output and the SM107 spcompress cubins.  Head dims 256 / 512 are not
+declared for trtllm-gen, so the resolver skips those rows.
 
 The five ``test_trtllm_gen_prefill*`` tests call
 ``trtllm_ragged_attention_deepseek`` (ragged MLA prefill) and are out of scope.
@@ -75,9 +82,11 @@ LEGACY_MAP = [
         "partial",
         "same grid, seed and tensors on trtllm-gen, legacy 256 MiB workspace, LSE "
         "where the legacy checks it; bf16 / fp16 D128 rows check the legacy reference "
-        "(1e-2, LSE 1e-3) and the workspace guard; xfail: skip-softmax, separate K/V "
-        "tables, NVFP4 KV / output, fp8 q with a 16-bit output; resolver skip: fp8 q, "
-        "D256; the wrapper-vs-function cross-check is dropped",
+        "(1e-2, LSE 1e-3) and the workspace guard; fp8 q / KV D128 rows with a bf16 / "
+        "fp16 / fp8 output check it at the legacy fp8 tolerances (4e-2 / 6e-2 for a "
+        "16-bit output, 5e-2 / 7e-2 for fp8), with host scales where the legacy "
+        "passes device tensors; xfail: skip-softmax, separate K/V tables, NVFP4 KV / "
+        "output; resolver skip: D256; the wrapper-vs-function cross-check is dropped",
     ),
     (
         "tests/attention/test_trtllm_gen_attention_prefill.py::test_trtllm_batch_prefill_lse_contract",
@@ -99,8 +108,7 @@ LEGACY_MAP = [
         "tests/attention/test_trtllm_gen_attention_prefill.py::test_trtllm_batch_prefill_cubin_variants",
         ["test_trtllm_batch_prefill_cubin_variants"],
         "unsupported-by-design",
-        "the legacy skips outside SM107; on SM107 xfail: plan() has no uses_spcompress "
-        "(and fp8 q is not declared for trtllm-gen)",
+        "the legacy skips outside SM107; on SM107 xfail: plan() has no uses_spcompress",
     ),
     (
         "tests/attention/test_trtllm_gen_attention_prefill.py::test_trtllm_batch_prefill_dynamic_page_size_gqa",
@@ -113,9 +121,8 @@ LEGACY_MAP = [
         "tests/attention/test_trtllm_gen_attention_prefill.py::test_trtllm_batch_prefill_head_dim_512",
         ["test_trtllm_batch_prefill_head_dim_512"],
         "partial",
-        "(512, 512) and fp8 q are not declared for trtllm-gen (the legacy runs both "
-        "on B200): resolver skip; xfail: skip-softmax, separate K/V tables, fp8 q with "
-        "a bf16 output",
+        "(512, 512) is not declared for trtllm-gen (the legacy runs it on B200): "
+        "resolver skip; xfail: skip-softmax, separate K/V tables",
     ),
     (
         "tests/attention/test_trtllm_gen_attention_prefill.py::test_trtllm_gen_prefill",
@@ -152,8 +159,7 @@ LEGACY_MAP = [
 DEVICE = torch.device("cuda:0")
 
 SPCOMPRESS_XFAIL = (
-    "API limit: plan() has no uses_spcompress (the SM107 spcompress cubins); "
-    "fp8 q is not declared for trtllm-gen either"
+    "API limit: plan() has no uses_spcompress (the SM107 spcompress cubins)"
 )
 SKIP_SOFTMAX_XFAIL = (
     "API limit: PagedAttention has no skip-softmax threshold "
@@ -169,10 +175,6 @@ NVFP4_KV_XFAIL = (
 )
 NVFP4_OUT_XFAIL = (
     "API limit: run() has no NVFP4 output (packed FP4 output and its scale factors)"
-)
-O_DTYPE_XFAIL = (
-    "API limit: run() writes the output in q's dtype; no output dtype for fp8 q "
-    "with a bf16 / fp16 output"
 )
 
 
@@ -200,8 +202,9 @@ def _test_trtllm_batch_prefill(
     provide_lse: bool = False,
     uses_spcompress: bool = False,
 ):
-    # enable_pdl (None in every legacy row) and device_scale (host scales for
-    # the 16-bit rows that run) have no PagedAttention counterpart.
+    # enable_pdl (None in every legacy row) and device_scale have no
+    # PagedAttention counterpart: run() takes host-float scales, so the fp8
+    # rows (device_scale=True in the legacy) pass theirs as host floats.
 
     # the legacy skips
     compute_capability = get_compute_capability(torch.device(device="cuda"))
@@ -251,8 +254,6 @@ def _test_trtllm_batch_prefill(
         pytest.xfail(NVFP4_KV_XFAIL)
     if o_dtype == "nvfp4":
         pytest.xfail(NVFP4_OUT_XFAIL)
-    if o_dtype != q_dtype:
-        pytest.xfail(O_DTYPE_XFAIL)
 
     # Validate LSE only for paths where we have a reliable reference and a supported
     # (non-FP8 / non-FP4) numerical regime. Sink attention doesn't populate lse_ref.
@@ -270,29 +271,27 @@ def _test_trtllm_batch_prefill(
     expects_lse = check_lse and (effective_return_lse or provide_lse)
 
     num_qo_heads = num_kv_heads * head_grp_size
-    try:
-        resolve_paged_attention(
-            device=DEVICE,
-            num_qo_heads=num_qo_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim_qk=head_dim,
-            q_data_type=DTYPE_MAP[q_dtype],
-            kv_data_type=DTYPE_MAP[kv_dtype],
-            page_size=page_size,
-            kv_layout=kv_layout,
-            causal=causal,
-            lse_mode="base2" if expects_lse else "none",
-            window_left=window_left,
-            use_sinks=enable_sink,
-            backend="trtllm-gen",
-        )
-    except ValueError as e:
-        pytest.skip(f"trtllm-gen not runnable here: {e}")
-    if q_dtype == "fp8":
-        raise AssertionError(
-            "trtllm-gen now declares fp8 q: port the legacy fp8 path (q_scale folded "
-            "into sm_scale, 1 / o_scale into v_scale, the fp8 tolerances)"
-        )
+    resolve_kw = dict(
+        device=DEVICE,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim_qk=head_dim,
+        q_data_type=DTYPE_MAP[q_dtype],
+        kv_data_type=DTYPE_MAP[kv_dtype],
+        output_dtype=DTYPE_MAP[o_dtype],
+        page_size=page_size,
+        kv_layout=kv_layout,
+        causal=causal,
+        lse_mode="base2" if expects_lse else "none",
+        window_left=window_left,
+        use_sinks=enable_sink,
+        backend="trtllm-gen",
+    )
+    if head_dim not in (64, 128):
+        with pytest.raises(ValueError, match="unsupported head dims") as refusal:
+            resolve_paged_attention(**resolve_kw)
+        pytest.skip(f"trtllm-gen not runnable here: {refusal.value}")
+    resolve_paged_attention(**resolve_kw)
 
     # Set up test parameters
     torch.manual_seed(0)
@@ -423,6 +422,7 @@ def _test_trtllm_batch_prefill(
         head_dim_qk=head_dim,
         q_data_type=q.dtype,
         kv_data_type=kv_cache.dtype,
+        output_dtype=DTYPE_MAP[o_dtype],
         kv_layout=kv_layout,
         causal=causal,
         window_left=window_left,
@@ -462,16 +462,19 @@ def _test_trtllm_batch_prefill(
         workspace_buffer[softmax_end:guard_end].zero_()
 
     # the legacy scales are bmm1 = q_scale * k_scale * sm_scale and
-    # bmm2 = v_scale / o_scale; q_scale = o_scale = 1 for the 16-bit rows that
-    # get here
+    # bmm2 = v_scale / o_scale: q_scale goes to run() as itself (run() folds
+    # it into the softmax scale) and the output's quantization scale into
+    # v_scale.  They are 1.0 for the 16-bit rows and 0-dim tensors
+    # (to_float8) for the fp8 ones.
     output, lse_out = attn.run(
         q_input,
         (kv_cache[:, 0], kv_cache[:, 1]),
         out=out,
         lse=provided_lse,
         sm_scale=sm_scale,
-        k_scale=k_scale,
-        v_scale=v_scale,
+        q_scale=float(q_scale),
+        k_scale=float(k_scale),
+        v_scale=float(v_scale) / o_scale,
         sinks=(sink if enable_sink else None),
     )
     if expects_lse:
@@ -491,9 +494,13 @@ def _test_trtllm_batch_prefill(
     else:
         assert lse_out is None
 
-    # the legacy tolerance for 16-bit q / KV / output (the fp8 and nvfp4 rows
-    # do not get here)
-    rtol, atol = 1e-2, 1e-2
+    # the legacy tolerances (the nvfp4 rows do not get here)
+    if q_dtype == "fp8" and o_dtype == "fp8":
+        rtol, atol = 5e-2, 7e-2
+    elif q_dtype == "fp8" and o_dtype in ["bf16", "fp16"]:
+        rtol, atol = 4e-2, 6e-2
+    else:
+        rtol, atol = 1e-2, 1e-2
     allowed_mismatch_rate = 1e-7
     # Calculate max allowed mismatched elements based on tensor size
     total_elements = (output.float() * o_scale).numel()

@@ -42,7 +42,8 @@ Per batch: `causal is True`, or `causal is False` with `self.window_left == -1` 
 `build()` cannot tell today (section 4). The prefill Q is FP8 by default for an fp8 KV
 cache on SM90 and the SM100 family (`:1379-1389`). Fused output quantization asserts an
 FP8 Q (`:2609-2614`), so the Q clause also gives `output.dtype == q.dtype`, which `run()`
-requires. `window_left`, `logits_soft_cap` and `use_sinks` are `plan()` arguments, hence
+requires of a 16-bit Q (its only output dtype); the FP8-Q groups the clause leaves out are
+in "What stays". `window_left`, `logits_soft_cap` and `use_sinks` are `plan()` arguments, hence
 `plan_axes`; `sm_scale`, `k_scale`, `v_scale` and the sink tensor are `run()` arguments
 and may differ per layer.
 
@@ -54,7 +55,7 @@ when named):
 | axis | admitted |
 | --- | --- |
 | compute capability major | 8, 12: fa2, cuDNN. 9: fa3, fa2, cuDNN. 10: trtllm-gen, cuDNN, fa2. 11: none (vLLM admits 8.0 to 12.1, `:834-843`) |
-| Q / KV dtype | Q and KV of the same dtype, fp16 or bf16: every backend. fp8 e4m3 / e5m2 KV under an fp16 / bf16 Q: fa2 only |
+| Q / KV dtype | Q and KV of the same dtype, fp16 or bf16: every backend. fp8 e4m3 / e5m2 KV under an fp16 / bf16 Q: fa2 only. An fp8 e4m3 Q over an e4m3 KV cache with `output_dtype` (bf16, fp16 or e4m3) named in the plan: trtllm-gen only |
 | head dim (qk = vo) | 64: fa2, fa3, trtllm-gen. 128: all. 256: fa2, fa3. 512: fa2 |
 | page size (dense table: >= 8) | fa2, fa3, cuDNN: any. trtllm-gen: 16, 32, ..., 1024 |
 | `window_left >= 0` | causal: fa2, fa3, trtllm-gen. With `causal=False`: none (without a window every backend runs `causal=False`) |
@@ -257,9 +258,9 @@ Nothing is deletable while the paths of "What stays" remain; the unified branch 
 
 | path | legacy API | blocker | library work that would lift it |
 | --- | --- | --- | --- |
-| FP8-Q prefill: fp8 KV on SM90 and SM100 by default (`:1379-1389`) | prefill wrapper; `trtllm_batch_context_with_kv_cache` | no backend declares an fp8 Q; `run()` has no Q scale | fp8 Q on fa3 / trtllm-gen, fp8 KV on trtllm-gen |
+| FP8-Q prefill: fp8 KV on SM90 and SM100 by default (`:1379-1389`) | prefill wrapper; `trtllm_batch_context_with_kv_cache` | SM100 family: trtllm-gen declares an e4m3 Q over an e4m3 cache with `plan(output_dtype=)` and `run(q_scale=)` (the legacy `bmm1_scale` of `:2580-2586` is `sm_scale * q_scale * k_scale`), but the Q clause keeps the group out and the sketch passes neither (without `output_dtype` an fp8 Q fails at resolve, which keeps it on the legacy path). SM90: no backend declares an fp8 Q (fa3 does not); an e5m2 Q has no backend | SM100: none; engine: pass `output_dtype=self.model_config.dtype` for unfused FP8-Q prefill and `run(q_scale=self.get_q_scale(layer, attn_metadata.q_data_type_prefill))` for an e4m3 cache, not sketched or measured. SM90: fp8 Q on fa3 |
 | NVFP4 KV (`:2820-2826`, `:2906-2915`) | wrapper / one-shot with `kv_cache_sf` | no NVFP4 KV dtype, no block-scale argument | an NVFP4 KV axis |
-| Fused FP8 / NVFP4 output (`:2887-2903`) | one-shot with `o_sf_scale`, `FP4Tensor` | `out` must have the Q dtype | an output-dtype axis |
+| Fused FP8 / NVFP4 output (`:2887-2903`) | one-shot with `o_sf_scale`, `FP4Tensor` | FP8: trtllm-gen writes an e4m3 output of an e4m3 Q (`output_dtype=torch.float8_e4m3fn`, the output scale folded into `v_scale` as `:2634-2636` folds it into `bmm2_scale`), but fusion asserts an FP8 Q (`:2609-2614`) and `prefill_use_trtllm` (`:2615-2617`) and is enabled per layer via `output_scale` in `forward()` (`:2549-2550`), unknown to `FlashInferMetadataBuilder`. NVFP4: no output axis | FP8: none in the library; engine: a separate `output_dtype=torch.float8_e4m3fn` resolution / plan (and instance when fused and unfused layers share a KV-cache group), `1 / layer._o_scale_float` folded into `v_scale`, and admitting the unified path in `:2615-2617`, not sketched or measured. NVFP4: an NVFP4 output axis |
 | Mixed causal, per-request tensor (`:2080-2096`, `:2952-3009`) | one-shot with `variable_window_token_starts/ends` | `causal` is one bool per plan; no per-token bounds | per-request causal flags |
 | mm-prefix (`:1669-1687`, `:2195-2234`, `:2738-2777`); the causal plan made beside it can move | `BatchPrefillWithCausalBidirectionalRangesWrapper` | no range mask (`custom_mask` is dense and fa2 only) | a range-mask axis |
 | DCP prefill (`:433-510`, `:513-638`, `:2140-2161`, `:2782-2808`) | paged context pass (the wrapper, or `trtllm_batch_context_with_kv_cache` with `causal=False`, `return_lse=True`, `:490-507`) plus `BatchPrefillWithRaggedKVCacheWrapper` | no ragged-KV entry; the context pass reads the LSE of rows with an empty local shard | a ragged entry; defined `kv_len == 0` output |
@@ -267,7 +268,7 @@ Nothing is deletable while the paths of "What stays" remain; the unified branch 
 | Non-causal at `page_size >= 128` | prefill wrapper | not a library blocker: section 1 does not resolve it, because the engine documents these pages as running only on trtllm-gen (`:647-649`) and fa2 on vLLM's pool at these pages was not verified | a GPU test of fa2 at these pages |
 | Sinks with a soft cap; sinks at head dim 512 | sink wrapper / one-shot | fa2 / fa3 decline the pair; fa2 sink defect at 512 (M21), trtllm-gen undeclared there | kernel fixes, measurements |
 | A group whose layers differ in `window_left` (TRTLLM path, `:2956`, `:2987`; `:1901-1920` forbids it elsewhere) | one-shot, per-layer argument | `window_left` is a `plan()` argument | none: one instance and one plan per value (not sketched) |
-| Forced-TRTLLM groups (`use_trtllm_attention=True`, `page_size >= 128`) that `"trtllm-gen"` does not resolve: fp8 KV under an fp16 / bf16 Q, head dim 256 / 512, soft cap | one-shot, with the mock cache for the fp8 pair | trtllm-gen declares fp16 / bf16 KV, head dim 64 / 128, no soft cap (`PA/_backends/_capabilities.py:347-388`) | head dim 256 / 512 and fp8 KV declarations once tested (`_capabilities.py:216-220`); none for the soft cap. The engine can name `"fa2"` instead |
+| Forced-TRTLLM groups (`use_trtllm_attention=True`, `page_size >= 128`) that `"trtllm-gen"` does not resolve: fp8 KV under an fp16 / bf16 Q, head dim 256 / 512, soft cap | one-shot, with the mock cache for the fp8 pair | trtllm-gen declares fp16 / bf16 KV under a 16-bit Q (fp8 KV only under an e4m3 Q), head dim 64 / 128, no soft cap (`PA/_backends/_capabilities.py:347-388`) | head dim 256 / 512 and fp8 KV declarations once tested (`_capabilities.py:216-220`); none for the soft cap. The engine can name `"fa2"` instead |
 | Compute capability 11.x | all | no backend declares it | validation on that hardware |
 | FULL-graph prefill | one-shot with persistent buffers | engine side: no FULL-graph signal or bucket key in `build()`, and capture and serving streams differ (section 4) | none for the signal; a stream contract that fits capture-then-serve |
 | Decode half | trtllm-gen decode, XQA, decode wrapper | no decode-kernel adapter | a decode adapter |

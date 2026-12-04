@@ -3,10 +3,11 @@
 The legacy subject is ``sm120_fmha_fp8_paged_prefill``, the SM120 cute-dsl
 FP8 paged FMHA (also behind the legacy wrapper's ``backend="cute-dsl-prims"``):
 fp8 e4m3 q / K / V, an e4m3 P for P.V and an fp16 output, checked against an
-fp32 reference at 0.2.  No ``PagedAttention`` backend runs that kernel, fp8 q
-is not declared on any backend and the output is written in q's dtype, so
-every case is an expected failure naming those API limits (the head_dim 32
-rows also need (32, 32) declared).  The legacy gates come first (CuTe DSL
+fp32 reference at 0.2.  No ``PagedAttention`` backend runs that kernel and
+no backend declares an fp8 q on SM120 (trtllm-gen's e4m3 path, with its
+``output_dtype``, is SM100 only), so every case is an expected failure naming
+those API limits (the head_dim 32 rows also need (32, 32) declared).  The
+legacy gates come first (CuTe DSL
 experimental available, compute capability exactly 12.0), so on B200 every
 case skips like the legacy.  Same grids, so the node ids equal the legacy ids.
 """
@@ -36,8 +37,7 @@ LEGACY_MAP = [
         ["test_sm120_paged_uniform_q"],
         "unsupported-by-design",
         "xfail after the legacy SM120 gate: no backend for the SM120 cute-dsl FP8 "
-        "paged FMHA, no fp8 q, no output dtype (API limits); D32 rows also need "
-        "(32, 32)",
+        "paged FMHA, no fp8 q on SM120 (API limits); D32 rows also need (32, 32)",
     ),
     (
         "tests/attention/test_sm120_fmha_paged.py::test_sm120_paged_variable_kv_lengths",
@@ -62,9 +62,8 @@ LEGACY_MAP = [
 
 NO_BACKEND_XFAIL = (
     "API limit: no PagedAttention backend runs the SM120 cute-dsl FP8 paged FMHA "
-    "(sm120_fmha_fp8_paged_prefill), the legacy subject; fp8 q is not declared on "
-    "any backend and run() writes the output in q's dtype (the legacy writes fp16 "
-    "from fp8 q)"
+    "(sm120_fmha_fp8_paged_prefill), the legacy subject; no backend declares an "
+    "fp8 q on SM120 either (trtllm-gen's e4m3 path is SM100 only)"
 )
 
 

@@ -34,7 +34,8 @@ The predicate has an engine side (section 1 for P1-P3, section 4 for P4) and a l
 - `backend="fa2"`, flat form: compute-capability major is 8, 9, 10 or 12; q is fp16 or bf16; KV has q's dtype or is
   fp8 e4m3 / e5m2; `(head_dim_qk, head_dim_vo)` is (64, 64), (128, 128), (256, 256) or (512, 512); not `causal=False`
   with `window_left >= 0`; `num_qo_heads % num_kv_heads == 0`;
-- `backend="trtllm-gen"`, dense form: SM10x; q is fp16 or bf16 and KV has q's dtype; head dims (64, 64) or (128, 128);
+- `backend="trtllm-gen"`, dense form: SM10x; q is fp16 or bf16 and KV has q's dtype, or q and KV are fp8 e4m3 with
+  `output_dtype` (bf16, fp16 or e4m3) named; head dims (64, 64) or (128, 128);
   page size one of 16 ... 1024; no soft cap; not non-causal with a window (the legacy function raises there too,
   `flashinfer/prefill.py:9550`).
 
@@ -183,7 +184,7 @@ Rules and the engine work P3 needs beyond these diffs (engine side read, not run
 unified_ctx = (                              # at init; the CUDA-graph modes (T:1278-1296) stay on the decode kernel
     hasattr(flashinfer.prefill, "PagedAttention")
     and not self.use_fmha_v2                 # T:417, SM90 / SM120 run trtllm_fmha_v2_prefill
-    and self.data_type == self.q_data_type   # T:302-303; FP8 KV casts Q to FP8 (T:1951-1956)
+    and self.data_type == self.q_data_type   # T:302-303; FP8 KV casts Q to FP8 (T:1951-1956), last table
     and not self.uses_trtllm_gen_native_fp4  # T:318, kv_cache_sf
     and not envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get())  # T:2151
 unified_batch = (unified_ctx                 # per batch, in init_forward_metadata and forward_extend
@@ -285,7 +286,7 @@ for the context kernel on those rows at a cost that is not measured.
 | per-layer head counts below the planned maximum (`:2098-2104`) | paged `forward` with fewer heads | `run()` requires `q.shape[1] == num_qo_heads` | a run-time head count |
 | decode, multi-step draft (`:609-616`, `:1295-1308`, `:1765-1773`, `:2669-2996`) | `BatchDecodeWithPagedKVCacheWrapper`, `fast_decode_plan` | no decode adapter | decode adapter, hint forwarding, a handle to the reserved index buffer |
 | `T`: decode, TARGET_VERIFY, DRAFT_EXTEND_V2 (`T:1686`, `T:2022`, `T:2041`, `T:2061-2081`), the last also when eager, where the metadata branch P4 plans in serves it (`T:1501`, `T:1943-1946`) | `flashinfer.decode.trtllm_batch_decode_with_kv_cache` | decode kernel; metadata is refreshed inside the captured graph (`T:1388-1399`), where `plan()` raises | decode adapter with a plan-free replay |
-| `T`: FP8 e4m3 KV (`T:1951-1956`, `T:2153`), native NVFP4 (`T:2154`), skip-softmax (`T:2151`) | context / decode functions with `out_dtype`, `kv_cache_sf`, `skip_softmax_threshold_scale_factor` | fp8 Q is undeclared, `out` must have q's dtype, trtllm-gen declares fp16 / bf16 KV; no NVFP4 or skip-softmax argument | those axes on trtllm-gen |
+| `T`: FP8 e4m3 KV (`T:1951-1956`, `T:2153`), native NVFP4 (`T:2154`), skip-softmax (`T:2151`) | context / decode functions with `out_dtype`, `kv_cache_sf`, `skip_softmax_threshold_scale_factor` | FP8 e4m3 KV: expressible on trtllm-gen, not sketched: the e4m3 Q (cast at `T:1951-1956`, or the fused path's at `T:1907-1912`) over the e4m3 cache, `output_dtype=self.q_data_type` (`T:2153`), raw host `k_scale` / `v_scale` from `_get_scalar_scale` (`T:780-799`, called at `T:814-815`) alongside `q_scale=1.0` (`T:1948`) and `sm_scale=layer.scaling` (not `_get_bmm_scales`, which folds `layer.scaling` into `bmm1_scale`), and allocating `out = torch.empty_like(q, dtype=self.q_data_type)` when `out is None` (as `T:2185` does, instead of section 4's `torch.empty_like(q)`); no NVFP4 or skip-softmax argument | FP8 KV: none; engine: drop the dtype clause of section 4 for an e4m3 cache and pass those arguments with the `dtype=self.q_data_type` allocation, not measured. NVFP4 and skip-softmax axes on trtllm-gen |
 | `T`: SM90 / SM120 prefill (`T:2082-2113`); under CP those architectures call `trtllm_batch_context_with_kv_cache` instead (`T:2082` has `and not cp_active`; the CP gate checks the FlashInfer backend only, `layers/cp/zigzag.py:188-190`) | `flashinfer.prefill.trtllm_fmha_v2_prefill`; the context function | no FMHA v2 backend (fa3 / fa2 / cuDNN would change the kernel); trtllm-gen is declared for SM10x only | an fmha_v2 backend |
 | `T`: CP launch on SM100, a synthetic 2 x batch with its own `cu_seqlens` and the zigzag page table (`T:2158-2167`, `T:771-777`, `layers/cp/zigzag.py:455-464`); DLLM_EXTEND | the context function | CP: expressible, not sketched; DLLM_EXTEND: not assessed | none identified |
 | `T`: head dims other than 64 / 128 on SM100; forced KV split count (`T:140-148`, `T:513-532`) | context function; patched `flashinfer.decode.get_device_sm_count` | trtllm-gen declares (64, 64) and (128, 128); other dims resolve to fa2 or, for (192, 128), cuDNN; the split count is a decode-kernel control | measure and declare; none planned |

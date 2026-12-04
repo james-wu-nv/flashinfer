@@ -49,7 +49,9 @@ Prototype simplifications (documented, not hidden):
   per-tensor ``k_scale`` / ``v_scale`` at ``run()`` where the capability
   table declares it (fa2).  The same two scales multiply a fp16/bf16 KV
   cache on every backend (folded into the softmax scale / the output).
-  fp8 Q and nvfp4 are undeclared axes.
+  An fp8 e4m3 Q over an e4m3 KV cache is declared for trtllm-gen, with an
+  explicit ``output_dtype`` (bf16, fp16 or fp8) and the query's dequantization
+  scale ``run(q_scale=)``.  nvfp4 is an undeclared axis.
 - ``auto`` ranks the resolved candidates in ``plan()`` from host facts of
   the batch (``experimental/paged_attention/_auto_policy.py``): on every
   eager plan, and in CUDA-graph mode on the capacity's bounds and the
@@ -116,7 +118,7 @@ CUDA-graph lifecycle — three stages (``experimental/paged_attention/_graph.py`
     graph-mode plan it must run on that plan's stream — the stream the
     graph is replayed on, so the staging copies precede the replay.
     ``sm_scale`` /
-    ``k_scale`` / ``v_scale`` are launch scalars: a captured graph keeps the
+    ``q_scale`` / ``k_scale`` / ``v_scale`` are launch scalars: a captured graph keeps the
     values it was captured with.
 
 An instance constructed without ``graph_capacity`` / ``use_cuda_graph=True``
@@ -200,6 +202,7 @@ def resolve_paged_attention(
     head_dim_vo: Optional[int] = None,
     q_data_type: torch.dtype,
     kv_data_type: Optional[torch.dtype] = None,
+    output_dtype: Optional[torch.dtype] = None,
     page_size: int,
     kv_layout: str,
     causal: bool,
@@ -235,6 +238,12 @@ def resolve_paged_attention(
       ``"NHD"`` and ``causal=False``; ``trtllm_batch_context_with_kv_cache``:
       ``"HND"`` and ``causal=True``), so a default here would silently flip
       one of them for a caller porting from the other.
+    - ``q_data_type`` / ``kv_data_type`` / ``output_dtype``: the dtypes the
+      plans will use, as for :meth:`plan`.  An fp8 ``q_data_type`` needs
+      ``output_dtype`` named, and only the backends that run the (q, KV,
+      output) triple stay candidates (trtllm-gen: e4m3 q over an e4m3 KV
+      cache, with a bf16, fp16 or e4m3 output); the others are excluded with
+      the reason.
     - ``lse_mode``: the LSE the plans will request, with :meth:`plan`'s
       values (``"none"`` / ``"base2"`` / ``"basee"``).  Only whether an LSE
       is requested is pinned: every backend delivers either base, so one
@@ -288,6 +297,7 @@ def resolve_paged_attention(
         head_dim_vo=head_dim_vo,
         q_data_type=q_data_type,
         kv_data_type=kv_data_type,
+        output_dtype=output_dtype,
         page_size=page_size,
         kv_layout=kv_layout,
         causal=causal,
@@ -429,6 +439,7 @@ class PagedAttention:
         head_dim_vo: Optional[int] = None,
         q_data_type: torch.dtype,
         kv_data_type: Optional[torch.dtype] = None,
+        output_dtype: Optional[torch.dtype] = None,
         kv_layout: str,
         causal: bool,
         lse_mode: Optional[str] = None,
@@ -523,6 +534,7 @@ class PagedAttention:
             head_dim_vo=head_dim_vo,
             q_data_type=q_data_type,
             kv_data_type=kv_data_type,
+            output_dtype=output_dtype,
             kv_layout=kv_layout,
             causal=causal,
             lse_mode=lse_mode,
@@ -547,6 +559,7 @@ class PagedAttention:
         head_dim_vo: Optional[int] = None,
         q_data_type: torch.dtype,
         kv_data_type: Optional[torch.dtype] = None,
+        output_dtype: Optional[torch.dtype] = None,
         kv_layout: str,
         causal: bool,
         window_left: int = -1,
@@ -568,12 +581,21 @@ class PagedAttention:
           CPU mirrors; construction validates once, so plan() is zero-sync and
           several plans over the same batch derive their metadata once.
         - ``num_qo_heads / num_kv_heads / head_dim_qk / head_dim_vo / q_data_type /
-          kv_data_type / kv_layout``: the static model configuration.  The head
+          kv_data_type / output_dtype / kv_layout``: the static model configuration.  The head
           counts and head dims must be positive Python ints, whatever
           ``backend`` is (a ``bool`` or a numpy integer raises
           ``ValueError``); so must the metadata's ``page_size``,
           ``max_q_len`` and ``max_kv_len``.  ``kv_layout`` (``"HND"`` or
           ``"NHD"``) has no default.
+        - ``output_dtype``: the dtype ``run()`` writes; ``None`` is q's own,
+          the only output of a 16-bit q (any other value is excluded with
+          the reason).  An fp8 ``q_data_type`` has no default output, so it
+          needs ``output_dtype=torch.bfloat16`` / ``torch.float16`` / its own
+          fp8 dtype (trtllm-gen with an e4m3 KV cache); for an fp8 output the
+          output's quantization scale ``o_scale`` goes into ``run(v_scale=
+          v_scale / o_scale)``, the legacy ``bmm2`` scale, so ``out *
+          o_scale`` is the attention output.  ``output_dtype`` is frozen on a
+          CUDA-graph instance like the input dtypes.
         - ``causal``: required, like ``kv_layout`` (see
           :func:`resolve_paged_attention`).  ``True`` also enforces
           ``q_len_i <= kv_len_i`` per request, except
@@ -712,6 +734,7 @@ class PagedAttention:
             head_dim_vo=head_dim_vo,
             q_data_type=q_data_type,
             kv_data_type=kv_data_type,
+            output_dtype=output_dtype,
             kv_layout=kv_layout,
             causal=causal,
             window_left=window_left,
@@ -735,6 +758,7 @@ class PagedAttention:
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         sm_scale: Optional[float] = None,
+        q_scale: Optional[float] = None,
         k_scale: Optional[float] = None,
         v_scale: Optional[float] = None,
         sinks: Optional[torch.Tensor] = None,
@@ -772,12 +796,20 @@ class PagedAttention:
           batch and can change from batch to batch: give both pools one
           layout, or pin a backend.
         - ``out``: optional preallocated output, contiguous
-          ``(q.shape[0], num_qo_heads, head_dim_vo)``, dtype == q dtype.
+          ``(q.shape[0], num_qo_heads, head_dim_vo)``, in the planned
+          ``output_dtype`` (q's own unless the plan named another).
         - ``lse``: optional preallocated LSE buffer, contiguous fp32
           ``(q.shape[0], num_qo_heads)``; requires ``lse_mode != "none"``.
         - ``sm_scale``: softmax scale for this call (default
           ``1/sqrt(head_dim_qk)``); a per-layer value, so one plan serves
           layers with different scales.
+        - ``q_scale``: per-tensor scale of ``q``, a positive host float; omitted
+          means no scaling (1.0).  The dequantization scale of an fp8 query
+          (``real = fp8_value * q_scale``); for a 16-bit query it multiplies
+          q.  Every backend takes it through the softmax scale, as ``k_scale``
+          is (``sm_scale * q_scale``: the returned LSE, ``logits_soft_cap``
+          and ``sinks`` see the scaled logits).  A per-layer value; under a
+          captured graph the captured value replays.
         - ``k_scale`` / ``v_scale``: per-tensor scales of the K and V caches,
           positive host floats so the call stays sync-free; an omitted scale
           means no scaling (1.0).  For an fp8 ``kv_data_type`` they are the
@@ -812,6 +844,7 @@ class PagedAttention:
             out=out,
             lse=lse,
             sm_scale=sm_scale,
+            q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
             sinks=sinks,
