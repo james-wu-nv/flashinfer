@@ -34,7 +34,12 @@ from ._backends import (
     PagedAttentionCapabilities,
     derived_needs,
 )
-from ._contracts import PagedAttentionMetadata, PlanMetadata, Resolution
+from ._contracts import (
+    PagedAttentionMetadata,
+    PagedAttentionUnsupportedError,
+    PlanMetadata,
+    Resolution,
+)
 from ._controller import PagedAttentionController, workspace_requirements
 from ._graph import GraphBuffers, GraphCapacity
 from ._planning import DERIVED_FORMS, Derived, HostArrays, derive
@@ -52,6 +57,7 @@ __all__ = [
     "PagedAttentionCapabilities",
     "PagedAttentionController",
     "PagedAttentionMetadata",
+    "PagedAttentionUnsupportedError",
     "PlanMetadata",
     "Resolution",
     "derive",

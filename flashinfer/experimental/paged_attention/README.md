@@ -107,7 +107,9 @@ argument reference.
   optional CPU mirrors for a zero-sync plan. A `kv_seq_lens` entry of 0 marks
   a padding row, and a request with `q_len == 0` is legal too.
 - **Resolve.** `resolve_paged_attention` answers at engine init which
-  backends can run a configuration and why the others cannot.
+  backends can run a configuration and why the others cannot; it raises
+  `PagedAttentionUnsupportedError` (a `ValueError` subclass) when no backend
+  can run it, leaving argument and contract errors as plain `ValueError`.
 - **Plan.** `plan()` declares the LSE base (`lse_mode`) and the feature axes
   (`window_left`, `logits_soft_cap`, `custom_mask`, `use_sinks`,
   `fixed_split_size` / `disable_split_kv`), each capability-checked so

@@ -10958,6 +10958,7 @@ from ._paged_attention import (  # noqa: E402
 _PAGED_ATTENTION_LAZY = frozenset(
     {
         "PagedAttentionMetadata",
+        "PagedAttentionUnsupportedError",
         "GraphCapacity",
         "Resolution",
         "PagedAttentionCapabilities",

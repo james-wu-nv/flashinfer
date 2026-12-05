@@ -46,6 +46,7 @@ from torch.profiler import ProfilerActivity, profile
 from flashinfer.prefill import (
     PagedAttention,
     PagedAttentionMetadata,
+    PagedAttentionUnsupportedError,
     resolve_paged_attention,
 )
 
@@ -255,7 +256,7 @@ def bench_cell(
             kv_input_form="block_tables" if form == "dense" else "page_indices",
             **spec,
         )
-    except ValueError as e:
+    except PagedAttentionUnsupportedError as e:
         row["status"] = f"unsupported: {e}"
         return row
 

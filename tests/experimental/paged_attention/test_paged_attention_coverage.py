@@ -37,7 +37,11 @@ import math
 import pytest
 import torch
 
-from flashinfer.prefill import PagedAttention, resolve_paged_attention
+from flashinfer.prefill import (
+    PagedAttention,
+    PagedAttentionUnsupportedError,
+    resolve_paged_attention,
+)
 
 from .paged_attention_reference import reference_paged_prefill, scratch_workspace
 from .test_paged_attention_prototype import (
@@ -936,17 +940,36 @@ def test_tc09_zero_kv_row_cake_declines(monkeypatch):
 
 
 _PLAN_ROWS = [
-    ("unknown_backend", dict(backend="fa9"), "unknown backend"),
-    ("unknown_lse_mode", dict(lse_mode="base10"), "lse_mode must be one of"),
-    ("window_left_minus2", dict(window_left=-2), "window_left must be >= -1"),
-    ("kv_layout_bad", dict(kv_layout="DNH"), "kv_layout must be"),
-    ("heads_not_divisible", dict(num_qo_heads=7), "divisible"),
-    ("head_dim_vo_unsupported", dict(head_dim_vo=96), "no runnable backend"),
+    ("unknown_backend", dict(backend="fa9"), "unknown backend", ValueError),
+    (
+        "unknown_lse_mode",
+        dict(lse_mode="base10"),
+        "lse_mode must be one of",
+        ValueError,
+    ),
+    (
+        "window_left_minus2",
+        dict(window_left=-2),
+        "window_left must be >= -1",
+        ValueError,
+    ),
+    ("kv_layout_bad", dict(kv_layout="DNH"), "kv_layout must be", ValueError),
+    ("q_dtype_str", dict(q_data_type="bfloat16"), "q_data_type must be", ValueError),
+    ("causal_non_bool", dict(causal=1), "causal must be a bool", ValueError),
+    ("heads_not_divisible", dict(num_qo_heads=7), "divisible", ValueError),
+    (
+        "head_dim_vo_unsupported",
+        dict(head_dim_vo=96),
+        "no runnable backend",
+        PagedAttentionUnsupportedError,
+    ),
 ]
 
 
-@pytest.mark.parametrize("label,over,match", _PLAN_ROWS, ids=[r[0] for r in _PLAN_ROWS])
-def test_tc09_plan_rejections(label, over, match):
+@pytest.mark.parametrize(
+    "label,over,match,exc_type", _PLAN_ROWS, ids=[r[0] for r in _PLAN_ROWS]
+)
+def test_tc09_plan_rejections(label, over, match, exc_type):
     p = _legal(seed=902)
     kw = dict(
         num_qo_heads=8,
@@ -960,11 +983,60 @@ def test_tc09_plan_rejections(label, over, match):
     )
     kw.update(over)
     attn = PagedAttention(scratch_workspace(torch.device(DEVICE)))
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(exc_type, match=match) as ei:
         attn.plan(make_metadata(p), **kw)
+    assert type(ei.value) is exc_type
     assert attn.backend is None  # nothing was published
     with pytest.raises(ValueError, match="before plan"):
         run(attn, p)
+    if label == "head_dim_vo_unsupported":
+        from flashinfer.prefill import GraphCapacity
+
+        cap = GraphCapacity.from_metadata(make_metadata(p))
+        with pytest.raises(PagedAttentionUnsupportedError, match=match):
+            PagedAttention.workspace_requirements(
+                cap,
+                device=torch.device(DEVICE),
+                num_qo_heads=8,
+                num_kv_heads=2,
+                head_dim_qk=128,
+                head_dim_vo=96,
+                q_data_type=torch.bfloat16,
+                kv_layout="HND",
+                causal=True,
+                backend="auto",
+            )
+        res = resolve_paged_attention(
+            device=torch.device(DEVICE),
+            num_qo_heads=8,
+            num_kv_heads=2,
+            head_dim_qk=128,
+            q_data_type=torch.bfloat16,
+            page_size=cap.page_size,
+            kv_layout="HND",
+            causal=True,
+            backend="auto",
+        )
+        for bad_kw, bad_match in (
+            (dict(kv_data_type="bfloat16"), "kv_data_type must be a torch.dtype"),
+            (dict(kv_layout="DNH"), "kv_layout must be 'HND' or 'NHD'"),
+            (dict(causal=1), "causal must be a bool"),
+            (dict(device="cpu"), "must be a CUDA device"),
+        ):
+            ws_kw = dict(
+                device=torch.device(DEVICE),
+                num_qo_heads=8,
+                num_kv_heads=2,
+                head_dim_qk=128,
+                q_data_type=torch.bfloat16,
+                kv_layout="HND",
+                causal=True,
+                backend=res,
+            )
+            ws_kw.update(bad_kw)
+            with pytest.raises(ValueError, match=bad_match) as ws_ei:
+                PagedAttention.workspace_requirements(cap, **ws_kw)
+            assert type(ws_ei.value) is ValueError
 
 
 def test_tc09_causal_envelope_and_metadata_device():

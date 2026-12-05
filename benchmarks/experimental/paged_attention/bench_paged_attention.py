@@ -111,6 +111,7 @@ from flashinfer.prefill import (
     BatchPrefillWithPagedKVCacheWrapper,
     PagedAttention,
     PagedAttentionMetadata,
+    PagedAttentionUnsupportedError,
     cudnn_batch_prefill_with_kv_cache,
     resolve_paged_attention,
     trtllm_batch_context_with_kv_cache,
@@ -639,10 +640,9 @@ def _bench_unified(args, case, backend, ctx):
             backend=backend,
             **ctx["static_kwargs"],
         )
-    except ValueError as exc:
-        # On this base resolve() raises ValueError both for capability
-        # rejections and for invalid arguments; the message carries the
-        # per-backend reason.
+    except PagedAttentionUnsupportedError as exc:
+        # Capability / probe rejection only; invalid arguments stay plain
+        # ValueError and propagate instead of looking like "unsupported".
         reason = str(exc).splitlines()[0]
         prefix = "no runnable backend for this configuration ("
         if reason.startswith(prefix) and reason.endswith(")"):

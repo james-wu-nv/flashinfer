@@ -20,9 +20,49 @@ LSE_MODES = ("none", "base2", "basee")
 LN2 = math.log(2.0)
 
 
+class PagedAttentionUnsupportedError(ValueError):
+    """No backend can run this paged-attention configuration.
+
+    Raised by :func:`resolve_paged_attention` — and transitively by
+    :meth:`PagedAttention.plan` and
+    :meth:`PagedAttention.workspace_requirements` when given a backend name,
+    ``"auto"`` or ``"autotune"`` — when every evaluated backend is excluded by
+    its capability table or runtime probe.  Argument and contract errors
+    (unknown backend name, malformed dtype or layout, contradictory split-KV
+    controls, invalid head counts or page size) stay plain ``ValueError``, so
+    an engine catching ``PagedAttentionUnsupportedError`` to keep a legacy
+    fallback does not swallow its own argument mistakes.
+    """
+
+
 def _expect(cond: bool, msg: str) -> None:
     if not cond:
         raise ValueError(msg)
+
+
+def _expect_dtype(name: str, value: Any) -> None:
+    _expect(
+        isinstance(value, torch.dtype),
+        f"{name} must be a torch.dtype, got {value!r}",
+    )
+
+
+def _expect_kv_layout(kv_layout: str) -> None:
+    _expect(
+        kv_layout in ("HND", "NHD"),
+        f"kv_layout must be 'HND' or 'NHD', got {kv_layout!r}",
+    )
+
+
+def _expect_bool(name: str, value: Any) -> None:
+    _expect(
+        isinstance(value, bool),
+        f"{name} must be a bool, got {value!r}",
+    )
+
+
+def _expect_causal(causal: bool) -> None:
+    _expect_bool("causal", causal)
 
 
 def _expect_lse_mode(lse_mode: str) -> None:
@@ -38,7 +78,9 @@ def _expect_window_left(window_left: int) -> None:
     # become a force-enabled negative window there while fa/cudnn read them
     # as unlimited — backend-divergent, so reject anything below -1 loudly.
     _expect(
-        isinstance(window_left, int) and window_left >= -1,
+        isinstance(window_left, int)
+        and not isinstance(window_left, bool)
+        and window_left >= -1,
         f"window_left must be >= -1 (-1 = unlimited), got {window_left!r}",
     )
 
@@ -734,9 +776,14 @@ __all__ = [
     "LN2",
     "LSE_MODES",
     "PagedAttentionMetadata",
+    "PagedAttentionUnsupportedError",
     "PlanMetadata",
     "Resolution",
+    "_expect_bool",
+    "_expect_causal",
     "_expect_custom_mask",
+    "_expect_dtype",
+    "_expect_kv_layout",
     "_expect_pinned_device",
     "_expect_split_kv_control",
     "_normalize_logits_soft_cap",

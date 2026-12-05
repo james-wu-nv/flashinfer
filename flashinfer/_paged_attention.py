@@ -169,6 +169,7 @@ _FEATURE = "PagedAttention"
 # that importing core never loads the experimental package.
 _LAZY_EXPORTS = {
     "PagedAttentionMetadata": "PagedAttentionMetadata",
+    "PagedAttentionUnsupportedError": "PagedAttentionUnsupportedError",
     "GraphCapacity": "GraphCapacity",
     "Resolution": "Resolution",
     "PagedAttentionCapabilities": "PagedAttentionCapabilities",
@@ -222,8 +223,11 @@ def resolve_paged_attention(
     Callable at engine init, before the KV pool is allocated and before any
     CUDA graph is captured (vLLM decides its cudagraph mode and Q dtype at
     that point).  Returns the candidate set plus a reason for every excluded
-    backend; raises ``ValueError`` when nothing can run.  Pass the result to
-    :meth:`PagedAttention.plan` as ``backend=`` to pin the candidate set.
+    backend; raises :class:`PagedAttentionUnsupportedError` (a ``ValueError``
+    subclass) when every evaluated backend is excluded by capabilities or
+    runtime probes, while argument and contract violations raise a plain
+    ``ValueError``.  Pass the result to :meth:`PagedAttention.plan` as
+    ``backend=`` to pin the candidate set.
     The order of the set is the estimate available without a batch;
     ``plan()`` ranks the set again for each batch.
 

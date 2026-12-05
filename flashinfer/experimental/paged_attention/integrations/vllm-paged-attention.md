@@ -47,9 +47,11 @@ in "What stays". `window_left`, `logits_soft_cap` and `use_sinks` are `plan()` a
 `plan_axes`; `sm_scale`, `k_scale`, `v_scale` and the sink tensor are `run()` arguments
 and may differ per layer.
 
-Library-side part: `resolve_paged_attention(...)` (section 1) raises `ValueError` when
-nothing can run, with the reason of each backend it evaluated (all under `"auto"`, one
-when a backend is named). What it admits (`PA/_backends/_capabilities.py`; `cake` runs only
+Library-side part: `resolve_paged_attention(...)` (section 1) raises
+`PagedAttentionUnsupportedError` (a `ValueError` subclass) when nothing can run,
+with the reason of each backend it evaluated (all under `"auto"`, one
+when a backend is named), while argument and contract mistakes stay plain `ValueError`.
+What it admits (`PA/_backends/_capabilities.py`; `cake` runs only
 when named):
 
 | axis | admitted |
@@ -72,7 +74,8 @@ bf16 Q over an fp8 cache) moves only where section 1 does not name `"trtllm-gen"
 
 ```python
 +from flashinfer.prefill import (            # module level, beside :13-23
-+    GraphCapacity, PagedAttention, PagedAttentionMetadata, resolve_paged_attention)
++    GraphCapacity, PagedAttention, PagedAttentionMetadata,
++    PagedAttentionUnsupportedError, resolve_paged_attention)
 +self._prefill_cfg = dict(                   # __init__; shared by resolve and plan()
 +    num_qo_heads=self.num_qo_heads, num_kv_heads=self.num_kv_heads, head_dim_qk=self.head_dim,  # :1100-1105
 +    q_data_type=self.q_data_type_prefill, kv_data_type=self.kv_cache_dtype,      # :1151, :1137-1145
@@ -94,7 +97,7 @@ bf16 Q over an fp8 cache) moves only where section 1 does not name `"trtllm-gen"
 +        self._prefill_res[causal] = resolve_paged_attention(
 +            device=self.device, page_size=self.page_size, causal=causal, lse_mode="none",
 +            use_sinks=self.has_sinks, backend=backend_for(causal), **self._prefill_cfg)
-+    except ValueError as e:                  # carries each evaluated backend's reason
++    except PagedAttentionUnsupportedError as e:   # carries each evaluated backend's reason
 +        logger.info_once("unified prefill off (causal=%s): %s", causal, e)
 +self._prefill_attn, self._prefill_attn_cudagraph = None, {}   # eager instance (lazy); FULL-graph buckets
 ```

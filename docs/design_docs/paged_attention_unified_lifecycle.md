@@ -116,10 +116,11 @@ It does not define:
 ## Public surface
 
 `flashinfer/prefill.py` imports `PagedAttention` and `resolve_paged_attention`
-eagerly from `flashinfer/_paged_attention.py` and exposes the value types
-`PagedAttentionMetadata`, `GraphCapacity`, `Resolution` and
-`PagedAttentionCapabilities` through a module `__getattr__`, so importing
-`flashinfer` never loads the experimental package
+eagerly from `flashinfer/_paged_attention.py` and exposes the value and
+exception types `PagedAttentionMetadata`, `PagedAttentionUnsupportedError`,
+`GraphCapacity`, `Resolution` and `PagedAttentionCapabilities` through a
+module `__getattr__`, so importing `flashinfer` never loads the experimental
+package
 (`tests/experimental/paged_attention/test_paged_attention_contract_cpu.py::test_importing_flashinfer_does_not_load_the_experimental_package`).
 `resolve_paged_attention`, `PagedAttention.plan` and `run` carry
 `@flashinfer_experimental_api`; calling one is the opt-in and emits an
@@ -143,7 +144,15 @@ resolve_paged_attention(
 ```
 
 Tensor-free. Returns the candidate set, in resolve-time order, and a reason
-for every excluded backend; raises `ValueError` when nothing can run. The
+for every excluded backend; raises `PagedAttentionUnsupportedError` (a
+`ValueError` subclass) when every evaluated backend is excluded by its
+capability table or runtime probe, while argument and contract violations
+(unknown backend name, bad layout or dtype type, missing fp8 `output_dtype`,
+invalid head counts / page size / split-KV controls) stay plain `ValueError`.
+Because `plan()` and `workspace_requirements()` call
+`resolve_paged_attention()` when `backend` is a string (`"auto"`,
+`"autotune"`, or a backend name), `PagedAttentionUnsupportedError` propagates
+from those calls too. The
 result is pinned to `device` (compute capability major, minor and device
 index) or, with only `cc_major`, to that major and no device
 (`_selection._bind_device`). `max_q_len` is an optional shape hint, the
@@ -1469,16 +1478,15 @@ time, and frozen by the first graph-mode plan:
   `tests/experimental/paged_attention/test_legacy_unified_trtllm_gen_attention_prefill.py`. An fp8 q has no
   default output: `plan()`, `resolve_paged_attention()` and
   `workspace_requirements()` take `output_dtype`, and omitting it with an
-  fp8 q raises `ValueError` (in `workspace_requirements()`, when resolving a
-  backend name / `"auto"` / `"autotune"`; a pinned `Resolution` skips
-  re-resolution), where the MLA wrapper's `output_dtype` and the
-  legacy wrapper's `o_data_type` default to q's dtype. The reason is a
-  caller that ports the legacy call with a 16-bit output: the vLLM port
-  passes its prefill q dtype (fp8 by default over an fp8 KV cache on SM90
-  and the SM100 family), catches the resolve `ValueError` to stay on the
-  legacy path, and gives `run()` the layer's output buffer (the model
-  dtype) and no `q_scale`; a default fp8 output would resolve and then fail
-  at `run()`. A 16-bit q
+  fp8 q raises plain `ValueError` (an argument-contract error, not
+  `PagedAttentionUnsupportedError`), where the MLA wrapper's `output_dtype`
+  and the legacy wrapper's `o_data_type` default to q's dtype. The reason is
+  a caller that ports a 16-bit output path: if an fp8 query defaulted to an
+  fp8 output, it would silently resolve and then fail later at `run()` on a
+  model-dtype `out` buffer; requiring an explicit `output_dtype` forces
+  callers catching `PagedAttentionUnsupportedError` either to guard fp8
+  queries before resolving (as `vllm-paged-attention.md` does in
+  `engine_ok`) or to pass `output_dtype` explicitly. A 16-bit q
   writes its own dtype only (any other `output_dtype` excludes every
   backend with the reason). `run(q_scale=)` is the legacy paged wrapper's
   argument (`sm_scale *= q_scale`); the MLA wrapper has no per-tensor q
@@ -1622,7 +1630,7 @@ declines run through the wrapper's `run()` and produce its records.
 | `MLAInputContract` | `PlanMetadata` plus the frozen contract dict in graph mode |
 | `_MLAPlanArguments` and its lazy resolver | `PlanMetadata`, `Derived`, `HostArrays` (`_planning.py`) |
 | `_auto_policy.py`: `backend="auto"` is resolved in `plan()`; per-architecture `ordered_*_backends` over the plan request; `_BatchMLAPagedAttentionAutoBackend.plan_from_wrapper` walks that order and moves on only on `_BackendPlanUnsupportedError`; a graph re-plan keeps the previous backend; the module also owns the `autotune` policy | `_auto_policy.py` only ranks (`plan_order`, per-architecture `ordered_*_backends` over `_PlanFacts`); `resolve_paged_attention()` fixes the candidate set at init (`cake` excluded under `auto`) and the controller walks it in `plan()`, moving on only on `_BackendPlanUnsupportedError`; a graph-mode instance keeps the first successful plan's backend; the module also owns the measured selection of `backend="autotune"` (`select_planned`), which the controller calls at the first `run()` |
-| `_backends/_capabilities.py`, `_BackendPlanUnsupportedError` (a `ValueError` subclass that reaches the caller) | same module name, same-named private type with the same base class; the controller converts it to a plain `ValueError` that names the backend or lists every candidate's reason (to be unified) |
+| `_backends/_capabilities.py`, `_BackendPlanUnsupportedError` (a `ValueError` subclass that reaches the caller) | same module name, same-named private type with the same base class for per-batch preflight rejections, which the controller converts to a plain `ValueError` that names the backend or lists every candidate's reason; resolve-time capability / probe exclusion raises the public `PagedAttentionUnsupportedError(ValueError)` |
 | `_fa_common.py` + `fa2_backend.py` + `fa3_backend.py` | `fa_backend.py` (one class, backend name parameter) |
 | `cutlass_backend.py`, `trtllm_gen_backend.py`, ... | `cudnn_backend.py`, `trtllm_gen_backend.py` (trtllm-gen and cake) |
 | reserved metadata buffers, `supports_cuda_graph_replan` per backend | `GraphCapacity`, `GraphBuffers`, `Transaction` in `_graph.py`; every backend re-plans through reserved storage |

@@ -48,9 +48,13 @@ from ._contracts import (
     PlanMetadata,
     Resolution,
     _expect,
+    _expect_bool,
+    _expect_causal,
     _expect_custom_mask,
+    _expect_dtype,
     _expect_head_dims,
     _expect_heads,
+    _expect_kv_layout,
     _expect_lse_mode,
     _expect_pinned_device,
     _expect_split_kv_control,
@@ -127,10 +131,26 @@ def workspace_requirements(
         f"batch size, total query tokens, maxes, page size), got {type(capacity).__name__}",
     )
     dev = torch.device(device) if device is not None else torch.device("cuda")
-    if dev.type == "cuda" and dev.index is None:
+    _expect(
+        dev.type == "cuda",
+        f"workspace_requirements(device=...) must be a CUDA device, got {dev}",
+    )
+    if dev.index is None:
         dev = torch.device("cuda", torch.cuda.current_device())
     head_dim_vo = head_dim_vo if head_dim_vo is not None else head_dim_qk
+    _expect_dtype("q_data_type", q_data_type)
     kv_data_type = kv_data_type if kv_data_type is not None else q_data_type
+    _expect_dtype("kv_data_type", kv_data_type)
+    output_dtype = _normalize_output_dtype(q_data_type, output_dtype)
+    _expect_heads(num_qo_heads, num_kv_heads)
+    _expect_head_dims(head_dim_qk, head_dim_vo)
+    _expect_kv_layout(kv_layout)
+    _expect_causal(causal)
+    _expect_window_left(window_left)
+    logits_soft_cap = _normalize_logits_soft_cap(logits_soft_cap)
+    _expect_bool("use_custom_mask", use_custom_mask)
+    _expect_bool("use_sinks", use_sinks)
+    _expect_bool("use_cuda_graph", use_cuda_graph)
     # None bounds plans with and without an LSE output.  The base changes
     # neither a bound nor the candidate set, so any LSE mode stands for it.
     if lse_mode is not None:
@@ -413,16 +433,16 @@ class PagedAttentionController:
             f"{self.device}",
         )
         head_dim_vo = head_dim_vo if head_dim_vo is not None else head_dim_qk
+        _expect_dtype("q_data_type", q_data_type)
         kv_data_type = kv_data_type if kv_data_type is not None else q_data_type
+        _expect_dtype("kv_data_type", kv_data_type)
         output_dtype = _normalize_output_dtype(q_data_type, output_dtype)
         # here, not only in resolve_paged_attention(): a pinned Resolution is
         # not re-resolved, and its config key compares with ``==``
         _expect_heads(num_qo_heads, num_kv_heads)
         _expect_head_dims(head_dim_qk, head_dim_vo)
-        _expect(
-            kv_layout in ("HND", "NHD"),
-            f"kv_layout must be 'HND' or 'NHD', got {kv_layout!r}",
-        )
+        _expect_kv_layout(kv_layout)
+        _expect_causal(causal)
         kv_input_form = metadata.kv_input_form
         _expect_window_left(window_left)
         _expect_lse_mode(lse_mode)
@@ -437,7 +457,7 @@ class PagedAttentionController:
                 self.device,
                 int((q_lens * metadata.kv_seq_lens_cpu.to(torch.int64)).sum()),
             )
-        use_sinks = bool(use_sinks)
+        _expect_bool("use_sinks", use_sinks)
         _expect_split_kv_control(fixed_split_size, disable_split_kv)
         _expect(
             isinstance(avoid_shape_builds, bool),

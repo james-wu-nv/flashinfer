@@ -28,6 +28,7 @@ from flashinfer.experimental.paged_attention import (
     GraphBuffers,
     GraphCapacity,
     PagedAttentionMetadata,
+    PagedAttentionUnsupportedError,
     _selection,
     heuristic_order,
     resolve_paged_attention,
@@ -761,8 +762,19 @@ def test_probes_run_only_for_capability_admitted_backends(monkeypatch):
         (dict(head_dim_qk=128.0), "head_dim_qk must be a positive host int"),
         (dict(head_dim_vo=np.int64(128)), "head_dim_vo must be a positive host int"),
         (dict(head_dim_qk=0), "head_dim_qk must be a positive host int"),
+        (dict(kv_layout="hnd"), "kv_layout must be 'HND' or 'NHD'"),
+        (dict(kv_layout="DNH"), "kv_layout must be 'HND' or 'NHD'"),
+        (dict(q_data_type="bfloat16"), "q_data_type must be a torch.dtype"),
+        (dict(kv_data_type="bfloat16"), "kv_data_type must be a torch.dtype"),
+        (dict(causal=1), "causal must be a bool"),
+        (dict(causal="true"), "causal must be a bool"),
+        (dict(use_custom_mask="false"), "use_custom_mask must be a bool"),
+        (dict(use_sinks="false"), "use_sinks must be a bool"),
+        (dict(backend="trtllm_gen"), "unknown backend"),
         (dict(kv_input_form="csr"), "kv_input_form"),
         (dict(window_left=-2), "window_left"),
+        (dict(window_left=False), "window_left"),
+        (dict(window_left=True), "window_left"),
         (dict(lse_mode="base10"), "lse_mode must be one of"),
         (dict(lse_mode=True), "lse_mode must be one of"),
         # None is workspace_requirements()' "either way", not a mode here
@@ -797,8 +809,60 @@ def test_probes_run_only_for_capability_admitted_backends(monkeypatch):
     ],
 )
 def test_resolve_rejects_contract_violations_before_capabilities(no_probes, kw, match):
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=match) as ei:
         _resolve(10, **kw)
+    # Contract and argument errors stay plain ValueError so callers catching
+    # PagedAttentionUnsupportedError for a legacy fallback do not swallow bugs.
+    assert type(ei.value) is ValueError
+
+
+@pytest.mark.parametrize("bad_cc", ["10", "sm100", 0, -1, True, False, 10.0])
+def test_resolve_rejects_malformed_cc_major_as_plain_value_error(no_probes, bad_cc):
+    with pytest.raises(ValueError, match="cc_major must be a positive host int") as ei:
+        _resolve(bad_cc)
+    assert type(ei.value) is ValueError
+
+
+@pytest.mark.parametrize(
+    "label,kw",
+    [
+        ("head_dim_96", dict(head_dim_qk=96)),
+        ("noncausal_window", dict(causal=False, window_left=16)),
+        ("cc11", dict(cc_major=11)),
+        ("named_fa3_on_sm100", dict(backend="fa3")),
+        (
+            "undeclared_fp8_triple",
+            dict(
+                q_data_type=torch.float8_e4m3fn,
+                kv_data_type=torch.float8_e5m2,
+                output_dtype=torch.bfloat16,
+            ),
+        ),
+    ],
+)
+def test_unsupported_configuration_raises_paged_attention_unsupported_error(
+    no_probes, label, kw
+):
+    """Capability exclusion raises PagedAttentionUnsupportedError (a ValueError
+    subclass), distinct from plain ValueError argument errors."""
+    assert issubclass(PagedAttentionUnsupportedError, ValueError)
+    call_kw = dict(kw)
+    cc_major = call_kw.pop("cc_major", 10)
+    with pytest.raises(
+        PagedAttentionUnsupportedError, match="no runnable backend"
+    ) as ei:
+        _resolve(cc_major, **call_kw)
+    assert isinstance(ei.value, ValueError)
+
+
+def test_probe_exclusion_raises_paged_attention_unsupported_error(monkeypatch):
+    monkeypatch.setattr(
+        _selection,
+        "PROBES",
+        {name: (lambda dev, n=name: f"{n} probe declined") for name in CAPABILITIES},
+    )
+    with pytest.raises(PagedAttentionUnsupportedError, match="probe declined"):
+        _resolve(10)
 
 
 @pytest.mark.parametrize(
@@ -1850,11 +1914,18 @@ def test_lazy_value_types_are_reachable_from_prefill():
     from flashinfer import prefill
 
     assert prefill.PagedAttentionMetadata is pa.PagedAttentionMetadata
+    assert prefill.PagedAttentionUnsupportedError is pa.PagedAttentionUnsupportedError
+    assert issubclass(prefill.PagedAttentionUnsupportedError, ValueError)
     assert prefill.Resolution is pa.Resolution
     assert prefill.PagedAttentionCapabilities is pa.PagedAttentionCapabilities
     assert entry.BackendCapability is pa.PagedAttentionCapabilities  # pre-rename alias
     assert entry.CAPABILITIES is pa.CAPABILITIES
-    assert {"PagedAttentionMetadata", "Resolution", "CAPABILITIES"} <= set(dir(entry))
+    assert {
+        "PagedAttentionMetadata",
+        "PagedAttentionUnsupportedError",
+        "Resolution",
+        "CAPABILITIES",
+    } <= set(dir(entry))
     with pytest.raises(AttributeError):
         prefill.NoSuchPagedAttentionThing  # noqa: B018
     with pytest.raises(AttributeError):

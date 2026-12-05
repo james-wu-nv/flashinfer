@@ -20,10 +20,15 @@ import torch
 from ._auto_policy import _AUTO_BACKEND_CANDIDATES
 from ._backends._capabilities import CAPABILITIES
 from ._contracts import (
+    PagedAttentionUnsupportedError,
     Resolution,
     _expect,
+    _expect_bool,
+    _expect_causal,
+    _expect_dtype,
     _expect_head_dims,
     _expect_heads,
+    _expect_kv_layout,
     _expect_lse_mode,
     _expect_page_size,
     _expect_split_kv_control,
@@ -103,6 +108,13 @@ def _bind_device(
       ``None``) and device-dependent probes are skipped.
     - neither given: the current CUDA device.
     """
+    if cc_major is not None:
+        _expect(
+            isinstance(cc_major, int)
+            and not isinstance(cc_major, bool)
+            and cc_major >= 1,
+            f"cc_major must be a positive host int, got {cc_major!r}",
+        )
     if device is None and cc_major is not None:
         return None, cc_major, None, None
     dev = torch.device(device) if device is not None else torch.device("cuda")
@@ -216,7 +228,10 @@ def resolve_paged_attention(
 ) -> Resolution:
     """Static backend resolution — no plan state, no tensors.
 
-    Raises ``ValueError`` when nothing can run, with per-backend reasons.
+    Raises :class:`PagedAttentionUnsupportedError` (a ``ValueError`` subclass)
+    when every evaluated backend is excluded by its capability table or
+    runtime probe, with per-backend reasons; argument and contract violations
+    stay plain ``ValueError``.
     The result is pinned to ``device`` (or to the current CUDA device when
     neither ``device`` nor ``cc_major`` is given); with only ``cc_major`` it
     is pinned to that compute-capability major and to no device.
@@ -249,12 +264,16 @@ def resolve_paged_attention(
     """
     if head_dim_vo is None:
         head_dim_vo = head_dim_qk
+    _expect_dtype("q_data_type", q_data_type)
     if kv_data_type is None:
         kv_data_type = q_data_type
+    _expect_dtype("kv_data_type", kv_data_type)
     output_dtype = _normalize_output_dtype(q_data_type, output_dtype)
     dev, cc_major, cc_minor, device_index = _bind_device(device, cc_major)
     _expect_heads(num_qo_heads, num_kv_heads)
     _expect_head_dims(head_dim_qk, head_dim_vo)
+    _expect_kv_layout(kv_layout)
+    _expect_causal(causal)
     if kv_input_form not in ("block_tables", "page_indices"):
         raise ValueError(
             f"kv_input_form must be 'block_tables' or 'page_indices', got "
@@ -266,7 +285,8 @@ def resolve_paged_attention(
     _expect_page_size(page_size, kv_input_form)
     _expect_max_q_len_hint(max_q_len)
     logits_soft_cap = _normalize_logits_soft_cap(logits_soft_cap)
-    use_custom_mask, use_sinks = bool(use_custom_mask), bool(use_sinks)
+    _expect_bool("use_custom_mask", use_custom_mask)
+    _expect_bool("use_sinks", use_sinks)
     _expect_split_kv_control(fixed_split_size, disable_split_kv)
 
     order = heuristic_order(cc_major, max_q_len)
@@ -321,7 +341,9 @@ def resolve_paged_attention(
 
     if not candidates:
         detail = "; ".join(f"{k}: {v}" for k, v in excluded.items())
-        raise ValueError(f"no runnable backend for this configuration ({detail})")
+        raise PagedAttentionUnsupportedError(
+            f"no runnable backend for this configuration ({detail})"
+        )
     return Resolution(
         backends=tuple(candidates),
         excluded=excluded,

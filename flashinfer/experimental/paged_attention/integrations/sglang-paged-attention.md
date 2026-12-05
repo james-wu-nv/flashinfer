@@ -30,7 +30,8 @@ and, on SM90, fa3; `backend="fa2"` keeps today's kernel.
 | P4 | `TRTLLMHAAttnBackend`, SM100 prefill call `flashinfer.prefill.trtllm_batch_context_with_kv_cache` for EXTEND / MIXED without CP, as `PagedAttentionMetadata.dense(...)` with `backend="trtllm-gen"` (the same kernel) | `T:1479-1509` / `T:2116-2156`, `T:2186-2222` | eager |
 
 The predicate has an engine side (section 1 for P1-P3, section 4 for P4) and a library side, which
-`resolve_paged_attention(...)` carries by raising `ValueError` unless:
+`resolve_paged_attention(...)` carries by raising `PagedAttentionUnsupportedError` (a `ValueError` subclass;
+argument and contract errors stay plain `ValueError`) unless:
 - `backend="fa2"`, flat form: compute-capability major is 8, 9, 10 or 12; q is fp16 or bf16; KV has q's dtype or is
   fp8 e4m3 / e5m2; `(head_dim_qk, head_dim_vo)` is (64, 64), (128, 128), (256, 256) or (512, 512); not `causal=False`
   with `window_left >= 0`; `num_qo_heads % num_kv_heads == 0`;
@@ -49,7 +50,9 @@ instance gets a custom mask on every plan or on none (P3 passes none); `q` carri
 ```python
  # module level, under `if is_flashinfer_available():` (:89-98); this file imports names, not the module
 +    try:
-+        from flashinfer.prefill import GraphCapacity, PagedAttention, PagedAttentionMetadata, resolve_paged_attention
++        from flashinfer.prefill import (
++            GraphCapacity, PagedAttention, PagedAttentionMetadata,
++            PagedAttentionUnsupportedError, resolve_paged_attention)
 +    except ImportError:       # a FlashInfer build without the API
 +        PagedAttention = ()   # falsy, and isinstance(x, ()) is False at every call site below
 def _resolve_unified_prefill(self, model_runner):   # (eager, graph) Resolutions; None keeps the legacy path
@@ -70,10 +73,10 @@ def _resolve_unified_prefill(self, model_runner):   # (eager, graph) Resolutions
         causal=True)                                             # no window, no soft cap: the defaults
     resolve = partial(resolve_paged_attention, device=self.workspace_buffer.device, page_size=1, lse_mode="none",
                       kv_input_form="page_indices", backend=self.prefill_backend, **self.prefill_plan_args)  # "fa2"
-    try:                      # the ValueError message carries the reason per backend
+    try:                      # the error message carries the reason per backend
         return (resolve(fixed_split_size=self.prefill_split_tile_size),   # None unless deterministic (:479-486)
                 resolve())    # for graph plans: a graph instance rejects fixed_split_size
-    except ValueError:
+    except PagedAttentionUnsupportedError:
         return None
  # FlashInferAttnBackend.__init__, after the updaters (:619-623). A skip_prefill backend has no updater (:619-622):
  # one FlashInferAttnBackend(skip_prefill=True) per multi-step draft step (:2720-2731); T:259-265 forwards the flag
