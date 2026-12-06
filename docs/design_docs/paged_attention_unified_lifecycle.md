@@ -558,9 +558,13 @@ is ranked: the controller narrows the candidate set to the frozen backend.
 With a pinned `Resolution` as `backend=` nothing is resolved per step
 either; a backend string is resolved again on every plan (about 0.02 ms on
 the host). `plan()` raises `RuntimeError` when the current stream is
-capturing. After the first graph-mode plan it must run on that plan's
-stream, the stream the graph is replayed on, so that the staging copies
-precede the replay; on another stream it raises `ValueError`.
+capturing. When a re-plan runs on a different stream than the previous
+graph-mode plan, the controller orders it after the previous stream with a
+non-blocking `stream.wait_stream(prev_stream)` before writing to reserved
+storage and rebinds `gb.stream` to the current stream (so engines that
+capture on a dedicated capture stream and re-plan / replay on a serving
+stream work without extra stream plumbing; each re-plan and its
+`graph.replay()` still belong on one stream, or the caller orders them).
 
 **Warm-up before capture.** Every backend needs one eager `run()` after the
 plan and before capture for its lazy work (module load, cuDNN graph build).

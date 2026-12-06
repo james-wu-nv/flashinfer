@@ -556,14 +556,6 @@ class PagedAttentionController:
                         "the first run() (eager, before capture) selects the one "
                         "the graph keeps"
                     )
-                stream = torch.cuda.current_stream(self.device)
-                _expect(
-                    gb.stream is None or stream == gb.stream,
-                    "CUDA graph re-plan on a different stream than the first "
-                    "graph-mode plan: the staging copies must be ordered before "
-                    "the replay — plan() and graph.replay() on one "
-                    "stream (the stream of the first graph-mode plan)",
-                )
             gb.preflight(metadata)
             # Capacity substitution: the captured kernels were planned with
             # the capacity maxes and keep reading them, so backends see those
@@ -776,13 +768,41 @@ class PagedAttentionController:
             _check_frozen_contract(self._frozen, contract)
 
         if gb is not None:
+            # Cross-stream re-plan (e.g. capture on a dedicated stream, serve
+            # and replay on the default stream): order this plan's staging
+            # copies and backend uploads after the stream that last wrote
+            # reserved storage, then rebind gb.stream.  If staging or a
+            # backend plan fails and rolls back on `stream`, order
+            # `prev_stream` after `stream` and restore `gb.stream` so an
+            # immediate replay on `prev_stream` (or a later plan on another
+            # stream) cannot race with the rollback copies.
+            prev_stream = gb.stream
+            stream = (
+                torch.cuda.current_stream(self.device)
+                if self.device.type == "cuda"
+                else None
+            )
+            if stream is not None:
+                if prev_stream is not None and stream != prev_stream:
+                    stream.wait_stream(prev_stream)
+                gb.stream = stream
             # stage the new batch into reserved storage; any failure below
             # (including inside the backend's own plan) restores every buffer
-            transaction = Transaction(gb.targets(metadata, fresh))
-            with transaction:
-                for _, c, m, d, _ in accepted:
-                    c.plan(m, d)
-                transaction.commit()
+            try:
+                transaction = Transaction(gb.targets(metadata, fresh))
+                with transaction:
+                    for _, c, m, d, _ in accepted:
+                        c.plan(m, d)
+                    transaction.commit()
+            except Exception:
+                if (
+                    stream is not None
+                    and prev_stream is not None
+                    and prev_stream != stream
+                ):
+                    prev_stream.wait_stream(stream)
+                    gb.stream = prev_stream
+                raise
         else:
             for _, c, m, d, _ in accepted:
                 c.plan(m, d)
@@ -790,8 +810,6 @@ class PagedAttentionController:
         # publish — nothing above mutated the published state (the backend
         # cache holds constructed objects, not plan state)
         if gb is not None:
-            if gb.stream is None:
-                gb.stream = torch.cuda.current_stream(self.device)
             self._graph = gb
             self._frozen = contract
         for n, c, _, _, _ in accepted:

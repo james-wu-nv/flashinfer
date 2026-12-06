@@ -1548,20 +1548,165 @@ def test_capture_on_smaller_buffers_binds_the_row_count(backend):
     torch.testing.assert_close(out.float(), ref[0], **OUT_TOL)
 
 
-def test_replan_on_another_stream_is_rejected():
-    """Re-plans stay on the stream of the first graph-mode plan,
-    the stream the graph is replayed on, so the staging copies precede the
-    replay."""
-    p = make_problem(seed=94, **_SHAPE)
-    _resolve_or_skip(p, "fa2")
-    attn = PagedAttention(
-        scratch_workspace(torch.device(p["device"])), use_cuda_graph=True
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_replan_on_another_stream_orders_and_replays(backend):
+    """Capture on a dedicated capture stream, then re-plan and replay on a
+    serving stream (and a third stream): each cross-stream re-plan orders its
+    staging copies after the previous plan's stream via wait_stream() without
+    host synchronization, rebinds gb.stream, and replays the new batch."""
+    p1 = make_problem(seed=94, **_SHAPE)
+    _resolve_or_skip(p1, backend)
+    p2 = _sibling_batch(p1, seed=95, shrink=True)
+    p3 = _sibling_batch(p1, seed=96, shrink=True)
+    dev = torch.device(p1["device"])
+    attn = PagedAttention(scratch_workspace(dev), use_cuda_graph=True)
+
+    q = p1["q"].clone()
+    k = p1["k_cache"].clone()
+    v = p1["v_cache"].clone()
+    out = torch.empty(
+        q.shape[0], p1["num_qo_heads"], p1["head_dim_vo"], dtype=q.dtype, device=dev
     )
-    _plan(attn, p, "fa2")
-    other = torch.cuda.Stream()
-    with torch.cuda.stream(other), pytest.raises(ValueError, match="stream"):
+    lse = torch.empty(q.shape[0], p1["num_qo_heads"], dtype=torch.float32, device=dev)
+
+    # First plan, warm-up and capture on a dedicated capture stream (engine pattern).
+    capture_stream = torch.cuda.Stream(device=dev)
+    capture_stream.wait_stream(torch.cuda.current_stream(dev))
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(capture_stream):
+        _plan(attn, p1, backend)
+        assert attn._impl._graph.stream == capture_stream
+        for _ in range(2):
+            attn.run(q, (k, v), out=out, lse=lse)
+        with torch.cuda.graph(g, stream=capture_stream):
+            attn.run(q, (k, v), out=out, lse=lse)
+
+    # Serve on the default stream: cross-stream re-plan orders after
+    # capture_stream via wait_stream() without host sync.
+    default_stream = torch.cuda.current_stream(dev)
+    assert default_stream != capture_stream
+    torch.cuda.synchronize()
+    rows2 = p2["q"].shape[0]
+    q[:rows2].copy_(p2["q"])
+    k.copy_(p2["k_cache"])
+    v.copy_(p2["v_cache"])
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        _plan(attn, p2, backend)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert attn._impl._graph.stream == default_stream
+
+    # Drain p2's plan upload (so fa2's upload-event check is already complete),
+    # then test REAL cross-stream overlap with NO host sync between streams:
+    # stall default_stream before g.replay() + snapshot, immediately re-plan p3
+    # and replay on third_stream, and verify the handoff did not host-sync and
+    # neither batch's output was corrupted by the other stream.
+    torch.cuda.synchronize()
+    torch.cuda._sleep(100_000_000)
+    g.replay()
+    out2_snap = out[:rows2].clone()
+    lse2_snap = lse[:rows2].clone()
+    busy = torch.cuda.Event()
+    busy.record(default_stream)
+
+    third_stream = torch.cuda.Stream(device=dev)
+    rows3 = p3["q"].shape[0]
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        with torch.cuda.stream(third_stream):
+            _plan(attn, p3, backend)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert not busy.query(), "cross-stream re-plan synchronized the host"
+    assert attn._impl._graph.stream == third_stream
+    with torch.cuda.stream(third_stream):
+        # _plan() already ordered third_stream after default_stream via
+        # wait_stream(), so overwriting the shared inputs and replaying here
+        # executes strictly after default_stream's g.replay() + snapshots.
+        q[:rows3].copy_(p3["q"])
+        k.copy_(p3["k_cache"])
+        v.copy_(p3["v_cache"])
+        g.replay()
+    torch.cuda.synchronize()
+    ref_out2, ref_lse2 = _reference(p2)
+    ref_out3, ref_lse3 = _reference(p3)
+    assert not torch.allclose(
+        ref_out2[: min(rows2, rows3)], ref_out3[: min(rows2, rows3)]
+    )
+    torch.testing.assert_close(out2_snap.float(), ref_out2, **OUT_TOL)
+    torch.testing.assert_close(lse2_snap, ref_lse2, **LSE_TOL)
+    torch.testing.assert_close(out[:rows3].float(), ref_out3, **OUT_TOL)
+    torch.testing.assert_close(lse[:rows3], ref_lse3, **LSE_TOL)
+
+
+def test_failed_cross_stream_replan_rolls_back_and_orders_previous_stream(monkeypatch):
+    """If staging / backend.plan() fails during a cross-stream re-plan on s2,
+    Transaction rolls back on s2, prev_stream (s1) waits on s2, gb.stream is
+    restored to s1, and an immediate replay on s1 computes the previous batch."""
+    p1 = make_problem(seed=98, **_SHAPE)
+    _resolve_or_skip(p1, "trtllm-gen")
+    p2 = _sibling_batch(p1, seed=99, shrink=True)
+    dev = torch.device(p1["device"])
+    attn = PagedAttention(scratch_workspace(dev), use_cuda_graph=True)
+
+    q = p1["q"].clone()
+    k = p1["k_cache"].clone()
+    v = p1["v_cache"].clone()
+    out = torch.empty(
+        q.shape[0], p1["num_qo_heads"], p1["head_dim_vo"], dtype=q.dtype, device=dev
+    )
+    lse = torch.empty(q.shape[0], p1["num_qo_heads"], dtype=torch.float32, device=dev)
+
+    s1 = torch.cuda.Stream(device=dev)
+    s2 = torch.cuda.Stream(device=dev)
+    s1.wait_stream(torch.cuda.current_stream(dev))
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(s1):
+        _plan(attn, p1, "trtllm-gen")
+        for _ in range(2):
+            attn.run(q, (k, v), out=out, lse=lse)
+        with torch.cuda.graph(g, stream=s1):
+            attn.run(q, (k, v), out=out, lse=lse)
+    assert attn._impl._graph.stream == s1
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("injected cross-stream plan failure")
+
+    monkeypatch.setattr(attn._impl._active, "plan", boom)
+    with (
+        torch.cuda.stream(s2),
+        pytest.raises(RuntimeError, match="injected cross-stream plan failure"),
+    ):
+        _plan(attn, p2, "trtllm-gen")
+    assert attn._impl._graph.stream == s1
+    with torch.cuda.stream(s1):
+        g.replay()
+    torch.cuda.synchronize()
+    ref_out1, ref_lse1 = _reference(p1)
+    torch.testing.assert_close(out.float(), ref_out1, **OUT_TOL)
+    torch.testing.assert_close(lse, ref_lse1, **LSE_TOL)
+
+
+def test_failed_replan_before_staging_keeps_previous_stream():
+    """A rejected cross-stream re-plan that fails before staging (e.g.
+    semantic drift) leaves gb.stream bound to the previous plan's stream."""
+    p = make_problem(seed=97, **_SHAPE)
+    _resolve_or_skip(p, "fa2")
+    dev = torch.device(p["device"])
+    attn = PagedAttention(scratch_workspace(dev), use_cuda_graph=True)
+    s1 = torch.cuda.Stream(device=dev)
+    s2 = torch.cuda.Stream(device=dev)
+    with torch.cuda.stream(s1):
         _plan(attn, p, "fa2")
-    _plan(attn, p, "fa2")  # back on the planning stream
+    assert attn._impl._graph.stream == s1
+    with (
+        torch.cuda.stream(s2),
+        pytest.raises(ValueError, match="CUDA graph re-plan"),
+    ):
+        _plan_with(attn, p, backend="fa2", causal=False)
+    assert attn._impl._graph.stream == s1
 
 
 def test_replan_reuses_the_pinned_resolution(monkeypatch):

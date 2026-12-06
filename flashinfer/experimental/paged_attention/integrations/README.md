@@ -29,7 +29,7 @@ FlashInfer 0.7.4, so every sketch keeps the legacy path beside the new branch. C
 | `...coverage.py::test_tc05_strided_inputs` | strided views: a fused-QKV head slice, a storage offset and a head-stride gap of `q` must be right on every backend; a non-unit inner stride, a narrow page-table view and K / V pools with different strides must be rejected or right; a K cache on the CPU must be rejected |
 | `...coverage.py::test_tc07_graph_cross_feature_replay` | plan, capture, re-plan a sibling batch, replay, for page-1 flat ids, NHD, window 16, fp16, fp8 KV and the three LSE modes; the re-plans run under the sync guard |
 | `...coverage.py::test_tc09_zero_q_row`, `::test_tc09_wide_dense_table_is_legal`; `test_paged_attention_prototype.py::test_zero_length_kv_rows_are_padding` | `q_len == 0` rows; a block table wider than the batch needs; `kv_len == 0` padding rows (vLLM style) and fill-value-1 rows (SGLang style: ordinary live rows) |
-| `test_paged_attention_cuda_graph.py`: `test_replan_toggles_padding_rows`, `test_decode_bucket_replan_with_zero_q_tail_rows`, `test_plan_during_capture_raises`, `test_eager_run_during_capture_raises`, `test_replan_on_another_stream_is_rejected`, `test_failed_replan_restores_previous_plan`, `test_graph_replan_rejects_semantic_drift`, `test_replan_capacity_bounds` | the graph rules the sketches rely on: rows turning into padding across re-plans of one captured graph; the rejections (a plan under capture, a `run()` of an eager instance under capture, a plan on another stream, with a changed semantic argument, above the capacity); a failed re-plan leaves the previous plan replaying |
+| `test_paged_attention_cuda_graph.py`: `test_replan_toggles_padding_rows`, `test_decode_bucket_replan_with_zero_q_tail_rows`, `test_plan_during_capture_raises`, `test_eager_run_during_capture_raises`, `test_replan_on_another_stream_orders_and_replays`, `test_failed_replan_restores_previous_plan`, `test_graph_replan_rejects_semantic_drift`, `test_replan_capacity_bounds` | the graph rules the sketches rely on: rows turning into padding across re-plans of one captured graph; cross-stream capture-then-serve re-plan ordering; the rejections (a plan under capture, a `run()` of an eager instance under capture, a plan with a changed semantic argument or above the capacity); a failed re-plan leaves the previous plan replaying |
 
 Not covered by any test: vLLM's fused K / V pool, SGLang's int64 lengths, 3-D pools and verify-shaped fill rows, the
 `TRTLLMHAAttnBackend` pipeline, and either engine's capture and serving streams. The one-off scripts the notes quote
@@ -50,7 +50,7 @@ moves today.
 | vLLM: causal prefill the engine forces onto the TRTLLM path (`use_trtllm_attention=True` or `page_size >= 128`), fp16 / bf16 Q over a cache of the same dtype, head dim 64 / 128, no soft cap | moves with a cost | `backend="trtllm-gen"` keeps the kernel; the cost is the FULL-graph flag and exact host lengths on every `build()` with a prefill row |
 | vLLM: other causal prefill (sink groups and an fp16 / bf16 Q over an fp8 cache, fa2 only, included) | moves with a cost | the kernel choice changes. SM100 family: `auto` ranks cuDNN / trtllm-gen / fa2 per batch where vLLM runs trtllm-gen today (the eager plan passes `avoid_shape_builds=True`, which moves cuDNN to the end); where the engine keeps trtllm-gen out the sketch names fa2, which also moves the batches the legacy `auto` promotes to cuDNN; a soft-cap group goes from trtllm-gen without the cap to fa2 with it. Other architectures: fixed orders, not measured through this API |
 | vLLM: non-causal prefill without a window at page size below 128 | moves with a cost | fa2 is named on the SM100 family, where a sink group planned non-causal starts applying sinks |
-| vLLM: FULL-graph prefill | stays on legacy | engine side: `build()` gets no FULL-graph signal or bucket key, and graphs are captured on one stream and served on another, while re-plans must stay on the stream of the first graph-mode plan |
+| vLLM: FULL-graph prefill | stays on legacy | engine side: `build()` gets no FULL-graph signal or bucket key (cross-stream capture-then-serve re-plans are ordered via `wait_stream()` and no longer rejected) |
 | vLLM: FP8-Q prefill (the default for an fp8 cache on SM90 and the SM100 family), NVFP4 KV, fused FP8 / NVFP4 output; mixed-causal batches, mm-prefix, DCP prefill | stays on legacy | an fp8 e4m3 Q is declared on trtllm-gen (SM100 family, an e4m3 cache, a named `output_dtype`, the e4m3 output of the fused FP8 output included) but not sketched, and on no SM90 backend; there is no NVFP4 KV or NVFP4 output axis; `causal` is one bool per plan; no range mask; no ragged-KV entry, and the DCP context pass reads the LSE of rows with an empty local shard |
 | vLLM: non-causal with a sliding window or at `page_size >= 128`; sinks with a soft cap or at head dim 512; a group whose layers differ in `window_left`; forced-TRTLLM groups with fp8 KV, head dim 256 / 512 or a soft cap; compute capability 11.x | stays on legacy | no backend runs non-causal with a window; the sketch does not resolve non-causal at those pages (fa2 on vLLM's pool there was not verified); fa2 / fa3 decline sinks with a cap and no backend declares sinks at head dim 512; `window_left` is a plan argument (one instance per value, not sketched); trtllm-gen declares none of the three; no backend declares 11.x |
 | vLLM: decode half; other callers (Step5 DSA sparse prefill, `FLASHINFER_TS` / `prims_ts` including Qwen4Exp QSA, Nemotron Shortcut SDSA, kernel benchmarks) | stays on legacy | no adapter for the trtllm-gen decode kernel, XQA or `fast_decode_plan` (`q_len == 1` rows run on the prefill kernels, not measured against the decode kernels). The other callers were read only as far as the first blocker: head dims (192, 192) undeclared and private CSR buffers (Step5), no `prims_ts` adapter, no decode adapter (SDSA); the benchmarks time the legacy entries |
@@ -98,11 +98,12 @@ Library-side, closed (each item re-checked against the code at `980715cb7`):
 
 Library-side, open (details in the notes; the missing axes are the "reason" column above):
 
-- **Stream rule.** A graph instance's re-plans must run on the stream of its first graph-mode plan
-  (`PA/_controller.py:508-515`), and `plan()` raises while the current stream is capturing, as does `run()` of an
-  instance that is not in graph mode. On the paths the notes traced, both engines capture on a stream of their own and
-  serve on another: this blocks vLLM's FULL-graph prefill and forces SGLang to issue a bucket's first plan on the
-  stream its re-plans and replays use.
+- **Stream rule (lifted for cross-stream re-plans).** `plan()` still raises while the current stream is capturing, as
+  does `run()` of an instance that is not in graph mode. A re-plan on another stream than the previous graph-mode plan
+  now orders itself after the previous stream with a non-blocking `stream.wait_stream(gb.stream)` before staging and
+  rebinds `gb.stream` (`PA/_controller.py`), so capturing on a dedicated stream and re-planning / replaying on the
+  serving stream works without extra stream plumbing in either engine. Each re-plan and its `graph.replay()` still belong
+  on one stream (or the caller orders them).
 - **Plan-time axes.** `causal`, `window_left`, `logits_soft_cap`, sinks and the head count are fixed by `plan()`, one
   instance per distinct combination, where the engines pass them per layer or per request. `resolve_paged_attention`
   and `workspace_requirements` take the flags under `plan()`'s names (`lse_mode=`, `use_sinks=`), so one dict serves
@@ -127,8 +128,8 @@ Engine-side, to carry in the real PRs (no shared block can be deleted: each migr
   and the MiniCPM adapter. `extend_seq_lens_cpu` is threaded to the plan site; the device lengths and `seq_lens_cpu` are
   int64 and need int32 casts; a mirror is passed only when it is live; the 3-D pools become 4-D views.
   `fast_prefill_plan` has no counterpart: a unified verify bucket skips its install and calls `plan()` on every replay;
-  the function stays for DRAFT_EXTEND_V2 and the opt-in EAGLE branch. Graph buckets need section 3 of the note: the
-  first plan on the stream that replays, a widened host mirror for verify fill rows, one instance and a bucket key per
+  the function stays for DRAFT_EXTEND_V2 and the opt-in EAGLE branch. Graph buckets need section 3 of the note: a
+  widened host mirror for verify fill rows, one instance and a bucket key per
   `full`-graph bucket, a `flat_capacity` that covers the 256 spare ids (or a sliced id list), zero-padded
   `extend_seq_lens_cpu`. `TRTLLMHAAttnBackend` needs layer groups derived at init, host mirrors from the extend lists
   and a `q`-shaped output with `run()` on `q[:total]`.

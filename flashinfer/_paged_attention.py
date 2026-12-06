@@ -114,9 +114,14 @@ CUDA-graph lifecycle — three stages (``experimental/paged_attention/_graph.py`
     are not read; ``out`` / ``lse`` rows past it are unspecified and may be
     written (a backend's whole-buffer post-processing, cuDNN's base
     conversion, trtllm-gen's ``-inf`` fill).  ``plan()`` is
-    rejected while the current stream is capturing, and after the first
-    graph-mode plan it must run on that plan's stream — the stream the
-    graph is replayed on, so the staging copies precede the replay.
+    rejected while the current stream is capturing.  A re-plan on another
+    stream than the previous graph-mode plan inserts a non-blocking
+    ``stream.wait_stream(prev_stream)`` before staging and rebinds to the
+    new stream (the handoff itself adds no host sync, though fa2 / fa3 still
+    wait if the previous plan's schedule upload is still in flight; capturing
+    on a dedicated capture stream and re-planning / replaying on the serving
+    stream works directly, and each re-plan and its ``graph.replay()`` still
+    belong on one stream, or the caller orders them).
     ``sm_scale`` /
     ``q_scale`` / ``k_scale`` / ``v_scale`` are launch scalars: a captured graph keeps the
     values it was captured with.

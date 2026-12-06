@@ -218,10 +218,13 @@ class GraphBuffers:
         self._device = device
         # bound by use: the smallest q/out/lse row count any run() has seen
         # (a graph captured on those buffers cannot reach past them), and the
-        # stream the first graph-mode plan staged on (re-plans and replays
-        # must stay on it, or a replay could overtake the staging copies)
+        # stream that last wrote reserved storage (allocation's torch.zeros or
+        # the most recent graph-mode plan; a later plan on another stream waits
+        # on it with wait_stream() and rebinds here)
         self.rows: Optional[int] = None
-        self.stream: Optional[torch.cuda.Stream] = None
+        self.stream: Optional[torch.cuda.Stream] = (
+            torch.cuda.current_stream(device) if device.type == "cuda" else None
+        )
         b = capacity.batch_size
         i32 = dict(dtype=torch.int32, device=device)
         # the caller-facing canonical metadata, mirrored into stable storage
@@ -253,6 +256,11 @@ class GraphBuffers:
                 f"< {MIN_DENSE_PAGE_SIZE}: it would be (batch, max_context); backends "
                 "that need one are capability-excluded there",
             )
+            if self._device.type == "cuda":
+                stream = torch.cuda.current_stream(self._device)
+                if self.stream is not None and stream != self.stream:
+                    stream.wait_stream(self.stream)
+                self.stream = stream
             self.block_tables = torch.zeros(
                 cap.batch_size,
                 cap.dense_table_width,

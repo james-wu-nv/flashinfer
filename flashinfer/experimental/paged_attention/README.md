@@ -143,7 +143,13 @@ CUDA graphs follow a three-stage lifecycle:
    frozen the same way (on every plan or on none), and the first masked plan
    reserves the packed-mask storage of the capacity.
 3. Calling `plan()` again with the same arguments then stages each step's
-   batch into the reserved storage so the captured `run()` replays it.
+   batch into the reserved storage so the captured `run()` replays it. A
+   re-plan on another stream than the previous graph-mode plan orders itself
+   after the previous stream via a non-blocking `wait_stream()` and rebinds
+   to the new stream (the handoff adds no host sync — fa2 / fa3 still wait
+   if the previous plan's schedule upload is in flight — so capture on a
+   capture stream followed by re-plan and replay on the serving stream works
+   directly).
 
 An instance built without `graph_capacity` / `use_cuda_graph=True` cannot be
 captured: its `run()` raises `RuntimeError` while the current stream is
