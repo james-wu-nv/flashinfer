@@ -13,8 +13,7 @@ with ``backend="fa2"`` or ``"auto"`` (fa2 here, fa3 on SM90a).
   only, with the legacy ids.
 - Configurations ``PagedAttention`` cannot express are expected failures
   (``pytest.xfail``) that name the missing API: fused RoPE
-  (``pos_encoding_mode``), NVFP4 KV, multi-item scoring, and causal rows with
-  ``q_len > kv_len`` (fully masked rows).
+  (``pos_encoding_mode``), NVFP4 KV, and multi-item scoring.
 
 The legacy page ids become ``PagedAttentionMetadata.csr`` (legal at every page
 size; backends that need a dense table derive it).  Like the legacy runs, the
@@ -208,9 +207,9 @@ LEGACY_MAP = [
     (
         "tests/attention/test_batch_prefill_kernels.py::test_paged_prefill_fully_masked_rows",
         ["test_paged_prefill_fully_masked_rows"],
-        "unsupported-by-design",
-        "xfail: causal plans require q_len <= kv_len per request (the fully masked "
-        "rows are rejected by the API contract)",
+        "equivalent",
+        "same #4452 fixture (causal q_len 34 > kv_len 1, page 1, NHD) on fa2: "
+        "fully masked rows write out 0 and LSE -inf, final row attends the single key",
     ),
     (
         "tests/attention/test_batch_prefill_kernels.py::test_paged_prefill_split_kv_empty_chunk",
@@ -1414,10 +1413,65 @@ def test_batch_prefill_with_paged_kv_cache_nvfp4_rope_large_head_bf16():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_paged_prefill_fully_masked_rows(dtype):
     """Legacy (#4452): causal q_len 34 > kv_len 1 leaves 33 fully masked rows
-    (out 0, LSE -inf)."""
-    pytest.xfail(
-        "API contract: a causal plan requires q_len <= kv_len per request, so "
-        "the fully masked rows are rejected"
+    (out 0, LSE -inf) while the final row attends the single key."""
+    qo_len, kv_len = 34, 1
+    num_qo_heads, num_kv_heads, head_dim = 32, 8, 128
+    page_size, num_pages = 1, 2
+    try:
+        resolve_paged_attention(
+            device=DEVICE,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            q_data_type=dtype,
+            page_size=page_size,
+            kv_layout="NHD",
+            causal=True,
+            lse_mode="base2",
+            kv_input_form="page_indices",
+            backend="fa2",
+        )
+    except ValueError as e:
+        pytest.skip(f"fa2 not runnable here: {e}")
+
+    q = torch.zeros(qo_len, num_qo_heads, head_dim, dtype=dtype, device=DEVICE)
+    k_cache = torch.zeros(
+        num_pages, page_size, num_kv_heads, head_dim, dtype=dtype, device=DEVICE
+    )
+    v_cache = torch.ones_like(k_cache)
+    metadata = PagedAttentionMetadata.csr(
+        qo_indptr=torch.tensor([0, qo_len], dtype=torch.int32, device=DEVICE),
+        kv_seq_lens=torch.tensor([kv_len], dtype=torch.int32, device=DEVICE),
+        kv_page_indices=torch.tensor([1], dtype=torch.int32, device=DEVICE),
+        page_size=page_size,
+        max_q_len=qo_len,
+        max_kv_len=kv_len,
+    )
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=DEVICE)
+    attn = PagedAttention(workspace).plan(
+        metadata,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim_qk=head_dim,
+        q_data_type=dtype,
+        kv_layout="NHD",
+        causal=True,
+        lse_mode="base2",
+        backend="fa2",
+    )
+    o, lse = attn.run(q, (k_cache, v_cache))
+
+    num_masked = qo_len - kv_len
+    assert not o.isnan().any() and not lse.isnan().any()
+    torch.testing.assert_close(
+        o[:num_masked], torch.zeros_like(o[:num_masked]), rtol=0, atol=0
+    )
+    assert torch.isneginf(lse[:num_masked]).all()
+    torch.testing.assert_close(
+        o[num_masked:], torch.ones_like(o[num_masked:]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        lse[num_masked:], torch.zeros_like(lse[num_masked:]), rtol=0, atol=0
     )
 
 

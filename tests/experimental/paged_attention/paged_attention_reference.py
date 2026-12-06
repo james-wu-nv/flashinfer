@@ -82,11 +82,18 @@ def reference_paged_prefill(
         if lq == 0:
             continue
         if lkv == 0:
-            # padding row: the contract leaves its values unspecified (finite
-            # output); the oracle's convention is the empty softmax, so tests
-            # exclude these rows from the comparison rather than rely on it
+            # Empty KV row: output is 0; LSE is -inf without sinks, or the
+            # sink logit in the requested base when sinks are present (fa2 /
+            # fa3 without sinks are guaranteed to write (0, -inf); other
+            # backends leave padding rows unspecified).
             out[s:e] = 0.0
-            lse[s:e] = float("-inf")
+            if sinks is not None:
+                sink_lse = (
+                    sinks.float() / math.log(2.0) if lse_base == "2" else sinks.float()
+                )
+                lse[s:e] = sink_lse.unsqueeze(0)
+            else:
+                lse[s:e] = float("-inf")
             continue
         q_i = q[s:e].float()  # (lq, Hq, Dqk)
         n_pages = (lkv + page_size - 1) // page_size
@@ -133,10 +140,22 @@ def reference_paged_prefill(
             scores = scores.masked_fill(~allowed.unsqueeze(0), float("-inf"))
         lse_i = torch.logsumexp(scores, dim=-1)  # (Hq, lq), natural log
         p = torch.softmax(scores, dim=-1)
+        if causal or window_left >= 0 or custom_mask is not None:
+            # Fully-masked rows (e.g. causal q_len > kv_len > 0) have all -inf
+            # scores: softmax gives 0/0 = NaN while the empty-row contract is
+            # out = 0, LSE = -inf (or LSE = sink when sinks are present).
+            empty_row = ~allowed.any(dim=-1)  # (lq,)
+            if empty_row.any():
+                p = p.masked_fill(empty_row.unsqueeze(0).unsqueeze(-1), 0.0)
         o_i = torch.einsum("hqk,hkd->qhd", p, v_i)  # (lq, Hq, Dvo)
         if sinks is not None:
             lse_sink = torch.logaddexp(lse_i, sinks.float().unsqueeze(1))  # (Hq, lq)
-            o_i = o_i * torch.exp(lse_i - lse_sink).transpose(0, 1).unsqueeze(-1)
+            scale = torch.where(
+                torch.isfinite(lse_sink),
+                torch.exp(lse_i - lse_sink),
+                torch.zeros_like(lse_i),
+            )
+            o_i = o_i * scale.transpose(0, 1).unsqueeze(-1)
             lse_i = lse_sink
         if lse_base == "2":
             lse_i = lse_i / math.log(2)

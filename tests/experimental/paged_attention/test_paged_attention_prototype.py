@@ -584,10 +584,12 @@ def test_resolution_pinning():
 
 
 def test_envelope_rejections():
-    """Negative KV lengths and causal q_len>kv_len on a live row are outside
-    the v1 envelope and must be rejected loudly (backends disagree on the LSE
-    of fully-masked rows: fa2 finite sentinel vs cudnn -inf).  kv_len 0 is a
-    padding row, covered by test_zero_length_kv_rows_are_padding."""
+    """Negative KV lengths are rejected loudly for every backend.  Causal
+    ``q_len > kv_len > 0`` (fully-masked rows) is accepted by fa2 / fa3
+    (writing ``(0, -inf)`` for the fully-masked rows and matching the oracle
+    on the rest) and declined in preflight by backends not yet verified for
+    it (trtllm-gen, cake, cudnn).  ``kv_len == 0`` is a padding row, covered
+    by ``test_zero_length_kv_rows_are_padding``."""
     p = make_problem(
         seed=29,
         batch_size=3,
@@ -605,14 +607,167 @@ def test_envelope_rejections():
         run_unified(
             {**p, "kv_seq_lens_cpu": kvn, "kv_seq_lens": kvn.to(p["device"])}, "fa2"
         )
-    # causal q>kv: force q_len 8 > kv_len 4 on request 0
+    # causal q > kv > 0: force q_len > kv_len >= 1 on request 0
     kvq = p["kv_seq_lens_cpu"].clone()
     q_lens = p["qo_indptr_cpu"].diff()
-    kvq[0] = max(1, int(q_lens[0]) - 1)
-    with pytest.raises(ValueError, match="q_len_i <= kv_len_i"):
-        run_unified(
-            {**p, "kv_seq_lens_cpu": kvq, "kv_seq_lens": kvq.to(p["device"])}, "fa2"
+    q0 = max(2, int(q_lens[0]))
+    if int(q_lens[0]) < 2:
+        # ensure request 0 has at least 2 query tokens so kv_len=1 leaves a masked row
+        p = make_problem(
+            seed=30,
+            batch_size=3,
+            max_q=8,
+            max_kv=64,
+            num_qo_heads=8,
+            num_kv_heads=2,
+            head_dim_qk=128,
+            page_size=16,
+            dtype=torch.bfloat16,
         )
+        kvq = p["kv_seq_lens_cpu"].clone()
+        q_lens = p["qo_indptr_cpu"].diff()
+        q0 = int(q_lens[0])
+    assert q0 >= 2
+    kvq[0] = 1
+    p_over = {**p, "kv_seq_lens_cpu": kvq, "kv_seq_lens": kvq.to(p["device"])}
+    for lse_mode, lse_base in (("base2", "2"), ("basee", "e")):
+        _, out, lse = run_unified(p_over, "fa2", causal=True, lse_mode=lse_mode)
+        ref_out, ref_lse = reference_paged_prefill(
+            p_over["q"],
+            p_over["k_cache"],
+            p_over["v_cache"],
+            p_over["qo_indptr_cpu"],
+            p_over["kv_seq_lens_cpu"],
+            p_over["block_tables"],
+            p_over["page_size"],
+            True,
+            lse_base=lse_base,
+        )
+        masked = q0 - 1
+        assert (out[:masked] == 0).all()
+        assert torch.isneginf(lse[:masked]).all()
+        torch.testing.assert_close(out[masked:].float(), ref_out[masked:], **OUT_TOL)
+        torch.testing.assert_close(lse[masked:], ref_lse[masked:], **LSE_TOL)
+    for other in ("trtllm-gen", "cudnn", "cake"):
+        try:
+            resolve_paged_attention(
+                device=torch.device(p_over["device"]),
+                num_qo_heads=p_over["num_qo_heads"],
+                num_kv_heads=p_over["num_kv_heads"],
+                head_dim_qk=p_over["head_dim_qk"],
+                head_dim_vo=p_over["head_dim_vo"],
+                q_data_type=p_over["dtype"],
+                page_size=p_over["page_size"],
+                kv_layout="HND",
+                causal=True,
+                lse_mode="base2",
+                backend=other,
+            )
+        except ValueError:
+            continue
+        with pytest.raises(ValueError, match="q_len_i <= kv_len_i"):
+            run_unified(p_over, other, causal=True)
+    # Ledger M25: fa2 declines causal q_len > kv_len >= 16 (prefill.cuh uint32
+    # underflow in mask_iteration) instead of silently skipping causal masking.
+    dev = p_over["device"]
+    qo_m25 = torch.tensor([0, 65], dtype=torch.int32)
+    kv_m25 = torch.tensor([64], dtype=torch.int32)
+    bt_m25 = torch.arange(4, dtype=torch.int32, device=dev).unsqueeze(0)
+    p_m25 = {
+        **p_over,
+        "q": torch.randn(65, 8, 128, dtype=torch.bfloat16, device=dev),
+        "k_cache": torch.randn(4, 2, 16, 128, dtype=torch.bfloat16, device=dev),
+        "v_cache": torch.randn(4, 2, 16, 128, dtype=torch.bfloat16, device=dev),
+        "qo_indptr_cpu": qo_m25,
+        "qo_indptr": qo_m25.to(dev),
+        "kv_seq_lens_cpu": kv_m25,
+        "kv_seq_lens": kv_m25.to(dev),
+        "block_tables": bt_m25,
+        "max_q_len": 65,
+        "max_kv_len": 64,
+    }
+    with pytest.raises(ValueError, match="ledger M25"):
+        run_unified(p_m25, "fa2", causal=True)
+
+
+@pytest.mark.parametrize("backend", ["fa2", "fa3"])
+@pytest.mark.parametrize(
+    "input_form,page_size", [("page_indices", 1), ("block_tables", 16)]
+)
+@pytest.mark.parametrize("lse_mode", ["base2", "basee"])
+@pytest.mark.parametrize("use_cuda_graph", [False, True], ids=["eager", "graph"])
+def test_fa_empty_kv_rows_write_zero_and_neg_inf(
+    backend, input_form, page_size, lse_mode, use_cuda_graph
+):
+    """Contract guarantee for fa2 / fa3: rows with ``kv_len == 0`` write zero
+    output and ``-inf`` LSE into NaN-poisoned buffers (eager and CUDA-graph
+    mode, both LSE bases, dense and flat paging), while live rows match the
+    oracle."""
+    p, live, padding = _padded_problem(
+        seed=63, input_form=input_form, style="vllm", page_size=page_size
+    )
+    _resolve_or_skip(p, backend)
+    dev = torch.device(p["device"])
+    attn = PagedAttention(scratch_workspace(dev), use_cuda_graph=use_cuda_graph)
+    md = make_metadata(p)
+    attn.plan(
+        md,
+        num_qo_heads=p["num_qo_heads"],
+        num_kv_heads=p["num_kv_heads"],
+        head_dim_qk=p["head_dim_qk"],
+        q_data_type=p["dtype"],
+        kv_data_type=p["kv_dtype"],
+        causal=True,
+        lse_mode=lse_mode,
+        backend=backend,
+        kv_layout="HND",
+    )
+    out = torch.full(
+        (p["q"].shape[0], p["num_qo_heads"], p["head_dim_vo"]),
+        float("nan"),
+        dtype=p["dtype"],
+        device=dev,
+    )
+    lse = torch.full(
+        (p["q"].shape[0], p["num_qo_heads"]),
+        float("nan"),
+        dtype=torch.float32,
+        device=dev,
+    )
+    if use_cuda_graph:
+        s = torch.cuda.Stream(device=dev)
+        s.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(s):
+            attn.run(p["q"], (p["k_cache"], p["v_cache"]), out=out, lse=lse)
+        torch.cuda.current_stream(dev).wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            attn.run(p["q"], (p["k_cache"], p["v_cache"]), out=out, lse=lse)
+        out.fill_(float("nan"))
+        lse.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+    else:
+        attn.run(p["q"], (p["k_cache"], p["v_cache"]), out=out, lse=lse)
+    empty = (~live).to(dev)
+    assert empty.any() and live.any()
+    assert (out[empty] == 0).all()
+    assert torch.isneginf(lse[empty]).all()
+    ref_out, ref_lse = reference_paged_prefill(
+        p["q"],
+        p["k_ref"],
+        p["v_ref"],
+        p["qo_indptr_cpu"],
+        p["kv_seq_lens_cpu"],
+        p["block_tables"] if input_form == "block_tables" else None,
+        p["page_size"],
+        True,
+        kv_page_indices=p["kv_page_indices"],
+        lse_base="2" if lse_mode == "base2" else "e",
+    )
+    live_dev = live.to(dev)
+    torch.testing.assert_close(out.float()[live_dev], ref_out[live_dev], **OUT_TOL)
+    torch.testing.assert_close(lse[live_dev], ref_lse[live_dev], **LSE_TOL)
 
 
 def _padded_problem(

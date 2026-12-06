@@ -6,10 +6,8 @@ against the fa2 ``BatchPrefillWithPagedKVCacheWrapper`` ("old scheduler").
 No ``PagedAttention`` backend runs that kernel: the unified backends are fa2,
 fa3, cudnn, trtllm-gen and cake.  Running fa2 in its place would compare the
 legacy reference kernel with itself.  So every case is an expected failure
-naming the missing backend; the NVFP4 cases also need an NVFP4 KV cache, and
-the causal "real workload" config (q_len > kv_len, fully masked rows) is
-outside the causal contract too.  The grids are the legacy grids, so the node
-ids equal the legacy ids.
+naming the missing backend; the NVFP4 cases also need an NVFP4 KV cache.
+The grids are the legacy grids, so the node ids equal the legacy ids.
 """
 
 import numpy as np
@@ -32,8 +30,7 @@ LEGACY_MAP = [
         ["test_batch_attention_correctness"],
         "unsupported-by-design",
         "same grid and ids; xfail: no PagedAttention backend runs the BatchAttention "
-        "holistic kernel (API limit); the causal q_len > kv_len config is also "
-        "outside the causal contract",
+        "holistic kernel (API limit)",
     ),
     (
         "tests/attention/test_batch_attention.py::test_batch_attention_nvfp4",
@@ -108,13 +105,7 @@ def test_batch_attention_correctness(
     test_dtype,
     logits_soft_cap,
 ):
-    reason = NO_BACKEND_XFAIL
-    if causal and any(qo_len > kv_len for kv_len, qo_len in seq_len_pairs):
-        reason += (
-            "; causal rows with q_len > kv_len (fully masked) are outside the "
-            "causal contract too"
-        )
-    pytest.xfail(reason)
+    pytest.xfail(NO_BACKEND_XFAIL)
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])

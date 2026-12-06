@@ -606,15 +606,24 @@ class PagedAttention:
           o_scale`` is the attention output.  ``output_dtype`` is frozen on a
           CUDA-graph instance like the input dtypes.
         - ``causal``: required, like ``kv_layout`` (see
-          :func:`resolve_paged_attention`).  ``True`` also enforces
-          ``q_len_i <= kv_len_i`` per request, except
-          for padding rows (``kv_len_i == 0``, see
-          :class:`PagedAttentionMetadata`): those are legal and read no KV
-          page; the row's output and LSE are unspecified by contract and MAY
-          BE LEFT UNWRITTEN (fa2/fa3 and cuDNN write a zero row and an LSE of
-          -inf, trtllm-gen leaves the rows untouched; cake declines such
-          batches with the typed signal because its kernel hangs on an empty
-          KV range) — never read a padding row.
+          :func:`resolve_paged_attention`).  When ``True``, bottom-right
+          causal rows with ``q_len_i > kv_len_i > 0`` leave the leading
+          ``q_len_i - kv_len_i`` query rows fully masked: ``fa2`` (for
+          ``kv_len_i < 16``; ``kv_len_i >= 16`` is declined because of the
+          upstream ``prefill.cuh`` uint32 underflow, ledger M25) and ``fa3``
+          (without sinks) accept them and write zero output and ``-inf`` LSE
+          for those rows when ``use_sinks=False`` (with ``use_sinks=True``,
+          ``fa2`` writes zero output and the sink logit in the planned LSE
+          base), while ``trtllm-gen``, ``cake`` and ``cudnn`` decline such
+          batches in preflight (so ``auto`` falls through to ``fa2`` / ``fa3``
+          where accepted).  Padding rows (``kv_len_i == 0``, see
+          :class:`PagedAttentionMetadata`) are legal on every backend except
+          ``cake`` (which declines them because its kernel hangs on an empty
+          KV range) and read no KV page: with ``use_sinks=False``, ``fa2``
+          and ``fa3`` are guaranteed to write zero output and ``-inf`` LSE for
+          them (with ``use_sinks=True``, ``fa2`` writes zero and the sink
+          logit), while on ``trtllm-gen`` and ``cudnn`` their output and LSE
+          remain unspecified by contract and may be left unwritten.
         - ``window_left``: sliding-window size (-1 = unlimited); backends
           without window support are capability-excluded.  Plan-time because
           it selects a compiled kernel variant on the FA backends.

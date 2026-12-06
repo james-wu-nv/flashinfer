@@ -105,7 +105,15 @@ argument reference.
   token-unit `qo_indptr`, per-request `kv_seq_lens`, a dense block table via
   `.dense(...)` or flat page ids via `.csr(...)`, required host maxes,
   optional CPU mirrors for a zero-sync plan. A `kv_seq_lens` entry of 0 marks
-  a padding row, and a request with `q_len == 0` is legal too.
+  a padding row (with `use_sinks=False`, `fa2` and `fa3` are guaranteed to
+  write zero output and `-inf` LSE for it; with `use_sinks=True`, `fa2` writes
+  zero and the sink logit; on other backends its output and LSE remain
+  unspecified and may be left unwritten), and a request with `q_len == 0` is
+  legal too. Causal rows with `q_len > kv_len > 0` (fully-masked leading rows)
+  are accepted by `fa2` (for `kv_len < 16`; `kv_len >= 16` is declined under
+  ledger M25) and `fa3` (without sinks), writing `(0, -inf)` for the masked
+  rows when `use_sinks=False`, and declined in preflight by `trtllm-gen`,
+  `cake` and `cudnn`.
 - **Resolve.** `resolve_paged_attention` answers at engine init which
   backends can run a configuration and why the others cannot; it raises
   `PagedAttentionUnsupportedError` (a `ValueError` subclass) when no backend

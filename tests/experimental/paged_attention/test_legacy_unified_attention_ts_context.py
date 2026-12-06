@@ -7,7 +7,8 @@ point ``flashinfer.attention.prims_ts.batch_prefill_with_paged_kv_cache``.
   (``PagedAttention``, ``PagedAttentionMetadata``, ``resolve_paged_attention``,
   ``GraphCapacity``): no internal tuning knobs, the fixed-table spelling, no
   planning under CUDA-graph capture, the caller's tensors kept, the table
-  validated, causal ``q_len > kv_len`` rejected.  Two invalid-metadata cases
+  validated, causal ``q_len > kv_len`` declined on trtllm-gen / cudnn (fa2
+  accepts it for ``kv_len < 16``).  Two invalid-metadata cases
   the legacy rejects are accepted by the unified contract (an out-of-pool
   page id, ``kv_len`` 0): expected failures naming that contract.
 - The kernel rows (graph replay over an updated fixed table, the D256 causal
@@ -438,7 +439,8 @@ LEGACY_MAP = [
         "tests/attention/test_attention_ts_context.py::test_attention_ts_context_run_rejects_causal_q_longer_than_kv",
         ["test_attention_ts_context_run_rejects_causal_q_longer_than_kv"],
         "partial",
-        "paged: plan() rejects Sq > Sk on fa2; packed (ragged) id skips",
+        "paged: plan() declines Sq > Sk on trtllm-gen (fa2 accepts kv_len < 16); "
+        "packed (ragged) id skips",
     ),
     (
         "tests/attention/test_attention_ts_context.py::test_attention_ts_context_paged_plan_uses_conservative_dynamic_facts",
@@ -1039,7 +1041,7 @@ def test_attention_ts_context_run_rejects_causal_q_longer_than_kv(paged: bool):
             q_data_type=torch.bfloat16,
             kv_layout="HND",
             causal=True,
-            backend="fa2",
+            backend="trtllm-gen",
         )
 
 

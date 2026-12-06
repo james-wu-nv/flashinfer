@@ -1042,10 +1042,43 @@ def test_tc09_plan_rejections(label, over, match, exc_type):
 def test_tc09_causal_envelope_and_metadata_device():
     p = _legal(seed=903)
     kv = p["kv_seq_lens_cpu"].clone()
-    kv[1] = 7  # q_len 8 > kv_len 7
+    kv[1] = 7  # q_len 8 > kv_len 7 on request 1 (1 fully-masked row)
+    p_over = _with_kv_lens(p, kv)
     attn = PagedAttention(scratch_workspace(torch.device(DEVICE)))
-    with pytest.raises(ValueError, match="q_len_i <= kv_len_i"):
-        plan(attn, _with_kv_lens(p, kv), "auto", causal=True)
+    # Under auto, trtllm-gen / cudnn decline q_len > kv_len > 0 in preflight
+    # and the walk falls through to fa2 / fa3, which write (0, -inf) for the
+    # fully-masked rows and match the oracle on the rest.
+    plan(attn, p_over, "auto", causal=True)
+    assert attn.backend in ("fa2", "fa3")
+    out, lse = run(attn, p_over)
+    ref_out, ref_lse = reference(p_over, causal=True)
+    s1 = int(p_over["qo_indptr_cpu"][1])
+    assert (out[s1 : s1 + 1] == 0).all()
+    assert torch.isneginf(lse[s1 : s1 + 1]).all()
+    keep = torch.ones(out.shape[0], dtype=torch.bool, device=out.device)
+    keep[s1 : s1 + 1] = False
+    torch.testing.assert_close(out[keep].float(), ref_out[keep], **OUT_TOL)
+    torch.testing.assert_close(lse[keep], ref_lse[keep], **LSE_TOL)
+    # Explicit trtllm-gen / cudnn decline the batch with a plain ValueError.
+    for backend in ("trtllm-gen", "cudnn"):
+        try:
+            resolve_paged_attention(
+                device=torch.device(DEVICE),
+                num_qo_heads=p["num_qo_heads"],
+                num_kv_heads=p["num_kv_heads"],
+                head_dim_qk=p["head_dim_qk"],
+                q_data_type=p["dtype"],
+                page_size=p["page_size"],
+                kv_layout="HND",
+                causal=True,
+                lse_mode="base2",
+                backend=backend,
+            )
+        except ValueError:
+            continue
+        with pytest.raises(ValueError, match="q_len_i <= kv_len_i") as ei:
+            plan(attn, p_over, backend, causal=True)
+        assert type(ei.value) is ValueError
     # the same metadata is legal non-causal
     plan(attn, _with_kv_lens(p, kv), "fa2", causal=False)
     out, lse = run(attn, _with_kv_lens(p, kv))

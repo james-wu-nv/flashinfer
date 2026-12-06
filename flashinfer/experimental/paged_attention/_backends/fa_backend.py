@@ -46,7 +46,12 @@ import numpy as np
 import torch
 
 from .._contracts import LN2, PlanMetadata
-from .._planning import FORM_HOST_ARRAYS, FORM_KV_PAGE_INDICES, Derived
+from .._planning import (
+    FORM_HOST_ARRAYS,
+    FORM_KV_PAGE_INDICES,
+    Derived,
+    causal_envelope_violation,
+)
 from ._capabilities import _BackendPlanUnsupportedError, _workspace_too_small
 
 
@@ -409,6 +414,36 @@ class _FaBackend:
                 raise _BackendPlanUnsupportedError(
                     f"{self.name} attention sinks with a custom mask are not verified"
                 )
+        if meta.causal:
+            if self.name == "fa2":
+                # Ledger M25: in include/flashinfer/attention/prefill.cuh,
+                # mask_iteration / num_iterations compute uint32
+                # `kv_len + ... - qo_len`, which underflows when causal
+                # q_len > kv_len >= CTA_TILE_KV (silently skipping causal
+                # masking).  CTA_TILE_KV >= 16 across all templates, so
+                # 0 < kv_len < 16 guarantees mask_iteration == 0 and is exact.
+                msg = causal_envelope_violation(
+                    meta.qo_indptr_cpu, meta.kv_seq_lens_cpu, min_kv_len=16
+                )
+                if msg is not None:
+                    raise _BackendPlanUnsupportedError(
+                        f"fa2: {msg} (ledger M25: FA2 causal q_len > kv_len is "
+                        "only safe for kv_len < 16 until prefill.cuh fixes "
+                        "uint32 mask_iteration underflow)"
+                    )
+            elif meta.use_sinks:
+                # On SM90, prefill_sm90.cuh exits early via store_zero (lse=-inf)
+                # for query tiles with num_kv_tiles <= 0 while tiles with
+                # num_kv_tiles > 0 fold the sink logit into LSE.
+                msg = causal_envelope_violation(
+                    meta.qo_indptr_cpu, meta.kv_seq_lens_cpu
+                )
+                if msg is not None:
+                    raise _BackendPlanUnsupportedError(
+                        f"fa3: {msg} (with use_sinks=True, FA3's early-exit "
+                        "epilogue omits the sink logit from LSE on tiles with "
+                        "num_kv_tiles <= 0)"
+                    )
 
     # ------------------------- scratch workspace -------------------------
 

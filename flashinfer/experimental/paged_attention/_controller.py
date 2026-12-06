@@ -447,8 +447,6 @@ class PagedAttentionController:
         _expect_window_left(window_left)
         _expect_lse_mode(lse_mode)
         need_lse = lse_mode != "none"
-        if causal:
-            metadata.validate_causal_envelope()
         logits_soft_cap = _normalize_logits_soft_cap(logits_soft_cap)
         if custom_mask is not None:
             q_lens = metadata.qo_indptr_cpu.diff().to(torch.int64)

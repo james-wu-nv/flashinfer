@@ -360,24 +360,45 @@ def validate_values(
     return host
 
 
+def causal_envelope_violation(
+    qo_indptr_cpu: torch.Tensor,
+    kv_seq_lens_cpu: torch.Tensor,
+    *,
+    min_kv_len: int = 1,
+) -> Optional[str]:
+    """Return a reason string if any request has ``q_len_i > kv_len_i >= min_kv_len``,
+    else ``None`` (host arrays, zero sync).
+
+    Padding rows (``kv_len_i == 0``) are exempt.  ``fa2`` accepts causal
+    ``q_len > kv_len`` for ``0 < kv_len < 16`` (below ``CTA_TILE_KV >= 16``,
+    avoiding the upstream ``prefill.cuh`` uint32 underflow; ledger M25) and
+    ``fa3`` accepts it without sinks; ``trtllm-gen``, ``cake`` and ``cudnn``
+    decline any ``q_len > kv_len > 0`` in ``preflight()`` with
+    ``_BackendPlanUnsupportedError``.
+    """
+    q_lens = qo_indptr_cpu.diff()
+    over = (q_lens > kv_seq_lens_cpu) & (kv_seq_lens_cpu >= min_kv_len)
+    if over.any():
+        bad = int(over.to(torch.int8).argmax().item())
+        return (
+            "causal masking requires q_len_i <= kv_len_i for every "
+            f"request; request {bad} has q_len {int(q_lens[bad].item())} > "
+            f"kv_len {int(kv_seq_lens_cpu[bad].item())}"
+        )
+    return None
+
+
 def validate_causal_envelope(host: HostArrays) -> None:
     """Causal masking requires q_len_i <= kv_len_i (host arrays, zero sync).
 
     Padding rows (kv_len 0) are exempt: their queries attend to nothing by
     contract, so the fully-masked-row question does not arise for them.
     """
-    q_lens = host.numpy("q_seq_lens")
-    kv = host.numpy("kv_seq_lens")
-    over = (q_lens > kv) & (kv > 0)
-    if over.any():
-        bad = int(np.argmax(over))
-        raise ValueError(
-            f"causal masking requires q_len_i <= kv_len_i for every "
-            f"request; request {bad} has q_len {int(q_lens[bad])} > kv_len "
-            f"{int(kv[bad])} (fully-masked rows have "
-            "backend-divergent LSE semantics and are outside the v1 "
-            "envelope)"
-        )
+    msg = causal_envelope_violation(
+        host.host_view("qo_indptr"), host.host_view("kv_seq_lens")
+    )
+    if msg is not None:
+        raise ValueError(msg)
 
 
 def derive(
@@ -494,6 +515,7 @@ __all__ = [
     "FORM_Q_SEQ_LENS",
     "Derived",
     "HostArrays",
+    "causal_envelope_violation",
     "derive",
     "normalize_needs",
     "validate_causal_envelope",

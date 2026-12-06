@@ -730,3 +730,65 @@ def test_fa2_kernel_sinks_head_dim_512_defect():
     )
     torch.testing.assert_close(out.float(), ref_out, **OUT_TOL)
     torch.testing.assert_close(lse, ref_lse, **LSE_TOL)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="ledger M25: the fa2 paged kernel computes uint32 "
+    "`kv_len + ... - qo_len` in mask_iteration / num_iterations "
+    "(include/flashinfer/attention/prefill.cuh), which underflows when causal "
+    "q_len > kv_len >= CTA_TILE_KV and silently skips causal masking (B200: "
+    "D128 q 65 / kv 64 -> masked row 0 non-zero up to 0.57, live rows off by "
+    "3.71).  Lift the kv_len < 16 guard in _FaBackend.preflight() when this "
+    "passes.",
+)
+def test_fa2_kernel_causal_q_gt_kv_underflow_defect():
+    """Runs the fa2 paged kernel through the legacy wrapper on causal
+    q_len = 65 > kv_len = 64 (the unified fa2 backend declines kv_len >= 16
+    until prefill.cuh fixes the uint32 underflow, see M25).  Strict xfail: a
+    kernel fix turns it into an XPASS and asks to lift the guard."""
+    import flashinfer
+
+    dev = torch.device("cuda:0")
+    hq, hk, d, page, q_len, kv_len = 8, 2, 128, 16, 65, 64
+    g = torch.Generator(device=dev).manual_seed(2525)
+    q = torch.randn(q_len, hq, d, dtype=torch.bfloat16, device=dev, generator=g)
+    npages = kv_len // page
+    k = torch.randn(npages, hk, page, d, dtype=torch.bfloat16, device=dev, generator=g)
+    v = torch.randn(npages, hk, page, d, dtype=torch.bfloat16, device=dev, generator=g)
+    qo = torch.tensor([0, q_len], dtype=torch.int32, device=dev)
+    kvi = torch.tensor([0, npages], dtype=torch.int32, device=dev)
+    ids = torch.arange(npages, dtype=torch.int32, device=dev)
+    last = torch.tensor([page], dtype=torch.int32, device=dev)
+    ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=dev)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "HND", backend="fa2")
+    w.plan(
+        qo,
+        kvi,
+        ids,
+        last,
+        hq,
+        hk,
+        d,
+        page,
+        causal=True,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+    )
+    out, lse = w.run(q, (k, v), return_lse=True)
+    torch.cuda.synchronize()
+    ref_out, ref_lse = reference_paged_prefill(
+        q,
+        k,
+        v,
+        qo.cpu(),
+        torch.tensor([kv_len], dtype=torch.int32),
+        None,
+        page,
+        True,
+        kv_page_indices=ids,
+    )
+    assert (out[:1] == 0).all()
+    assert torch.isneginf(lse[:1]).all()
+    torch.testing.assert_close(out[1:].float(), ref_out[1:], **OUT_TOL)
+    torch.testing.assert_close(lse[1:], ref_lse[1:], **LSE_TOL)

@@ -36,7 +36,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from .._contracts import PlanMetadata
-from .._planning import FORM_BLOCK_TABLES, FORM_Q_SEQ_LENS, Derived
+from .._planning import (
+    FORM_BLOCK_TABLES,
+    FORM_Q_SEQ_LENS,
+    Derived,
+    causal_envelope_violation,
+)
 from ._capabilities import _BackendPlanUnsupportedError
 
 # device -> can this cuDNN write ragged (packed) softmax stats on the paged path?
@@ -201,6 +206,10 @@ class _CudnnBackend:
             raise _BackendPlanUnsupportedError(
                 "cudnn-frontend python package not importable"
             )
+        if meta.causal:
+            msg = causal_envelope_violation(meta.qo_indptr_cpu, meta.kv_seq_lens_cpu)
+            if msg is not None:
+                raise _BackendPlanUnsupportedError(f"cudnn: {msg}")
 
     @staticmethod
     def workspace_bound(name: str, **_unused: Any) -> int:

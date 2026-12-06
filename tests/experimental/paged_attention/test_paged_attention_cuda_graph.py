@@ -342,17 +342,22 @@ def test_failed_replan_restores_previous_plan(backend):
     with torch.cuda.graph(g):
         attn.run(q, (k, v), out=out, lse=lse)
 
-    # a sibling batch that violates the causal envelope on one request
-    # (q_len > kv_len): metadata builds fine, plan() must fail AFTER the
-    # metadata is accepted and BEFORE anything is published
-    bad = _sibling_batch(p1, seed=46)
-    kv_bad = bad["kv_seq_lens_cpu"].clone()
-    i = int(bad["qo_indptr_cpu"].diff().argmax())
-    kv_bad[i] = max(1, int(bad["qo_indptr_cpu"].diff()[i]) - 1)
-    bad["kv_seq_lens_cpu"] = kv_bad
-    bad["kv_seq_lens"] = kv_bad.to(dev)
-    with pytest.raises(ValueError, match="causal masking requires"):
-        _plan(attn, bad, backend)
+    # a sibling batch rejected before staging must leave the previous plan
+    # intact: causal q_len > kv_len > 0 is declined in preflight by
+    # cudnn / trtllm-gen / cake; fa2 / fa3 accept it, so exercise semantic
+    # drift for those two.
+    if attn.backend in ("fa2", "fa3"):
+        with pytest.raises(ValueError, match="CUDA graph re-plan"):
+            _plan_with(attn, _sibling_batch(p1, seed=46), backend=backend, causal=False)
+    else:
+        bad = _sibling_batch(p1, seed=46)
+        kv_bad = bad["kv_seq_lens_cpu"].clone()
+        i = int(bad["qo_indptr_cpu"].diff().argmax())
+        kv_bad[i] = max(1, int(bad["qo_indptr_cpu"].diff()[i]) - 1)
+        bad["kv_seq_lens_cpu"] = kv_bad
+        bad["kv_seq_lens"] = kv_bad.to(dev)
+        with pytest.raises(ValueError, match="causal masking requires"):
+            _plan(attn, bad, backend)
 
     # and a failure INSIDE the transaction (the backend's own plan raising
     # after the reserved buffers were already overwritten) must roll them back
@@ -1886,6 +1891,100 @@ def test_decode_bucket_replan_with_zero_q_tail_rows(backend, style):
         _plan(attn, p, backend)
         g.replay()
         _check_rows(p, out, lse, n)
+
+
+def test_fa2_graph_replan_accepts_causal_q_gt_kv_fill_rows():
+    """SGLang DRAFT_EXTEND_V2 fill-row shape on a graph instance: causal rows
+    with q_len = 4 > kv_len = 1 at page_size = 1 (flat form) are accepted by
+    fa2 at capture and across re-plans, writing (0, -inf) for the 3 fully
+    masked rows of each fill request while live requests match the oracle."""
+    dev = torch.device("cuda:0")
+    hq, hk, d, page_size, b, draft = 8, 2, 128, 1, 4, 4
+    cap = GraphCapacity(
+        batch_size=b,
+        total_q_tokens=b * draft,
+        max_q_len=draft,
+        max_kv_len=64,
+        page_size=page_size,
+        kv_input_form="page_indices",
+        flat_capacity=b * 64,
+    )
+    attn = PagedAttention(scratch_workspace(dev), graph_capacity=cap)
+    gen = torch.Generator(device=dev).manual_seed(710)
+    num_pages = 300
+    k_cache = torch.randn(
+        num_pages, page_size, hk, d, dtype=torch.bfloat16, device=dev, generator=gen
+    )
+    v_cache = torch.randn(
+        num_pages, page_size, hk, d, dtype=torch.bfloat16, device=dev, generator=gen
+    )
+    q = torch.randn(b * draft, hq, d, dtype=torch.bfloat16, device=dev, generator=gen)
+    out = torch.full_like(q, float("nan"))
+    lse = torch.full((b * draft, hq), float("nan"), dtype=torch.float32, device=dev)
+
+    def _plan_lens(kv_lens_list):
+        qo_cpu = torch.arange(b + 1, dtype=torch.int32) * draft
+        kv_cpu = torch.tensor(kv_lens_list, dtype=torch.int32)
+        total_pages = int(kv_cpu.sum())
+        page_ids = torch.arange(total_pages, dtype=torch.int32, device=dev)
+        md = PagedAttentionMetadata.csr(
+            qo_indptr=qo_cpu.to(dev),
+            kv_seq_lens=kv_cpu.to(dev),
+            kv_page_indices=page_ids,
+            page_size=page_size,
+            max_q_len=draft,
+            max_kv_len=int(kv_cpu.max()),
+            qo_indptr_cpu=qo_cpu,
+            kv_seq_lens_cpu=kv_cpu,
+        )
+        attn.plan(
+            md,
+            num_qo_heads=hq,
+            num_kv_heads=hk,
+            head_dim_qk=d,
+            q_data_type=torch.bfloat16,
+            kv_layout="NHD",
+            causal=True,
+            lse_mode="base2",
+            backend="fa2",
+        )
+        return qo_cpu, kv_cpu, page_ids
+
+    # Capture with every row as a fill row (q_len=4 > kv_len=1).
+    qo1, kv1, ids1 = _plan_lens([1, 1, 1, 1])
+    g = _capture_run(attn, q, k_cache, v_cache, out, lse)
+
+    # Replay with mixed live and fill rows.
+    qo2, kv2, ids2 = _plan_lens([32, 16, 1, 1])
+    out.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+
+    ref_out, ref_lse = reference_paged_prefill(
+        q,
+        k_cache,
+        v_cache,
+        qo2,
+        kv2,
+        None,
+        page_size,
+        True,
+        kv_layout="NHD",
+        kv_page_indices=ids2,
+    )
+    # Requests 0 and 1 (live) and last row of fill requests 2 and 3 match oracle;
+    # first 3 rows of each fill request are fully masked -> (0, -inf).
+    for req_idx in (2, 3):
+        s = req_idx * draft
+        assert (out[s : s + draft - 1] == 0).all()
+        assert torch.isneginf(lse[s : s + draft - 1]).all()
+    live_rows = list(range(0, 2 * draft)) + [
+        2 * draft + draft - 1,
+        3 * draft + draft - 1,
+    ]
+    torch.testing.assert_close(out[live_rows].float(), ref_out[live_rows], **OUT_TOL)
+    torch.testing.assert_close(lse[live_rows], ref_lse[live_rows], **LSE_TOL)
 
 
 # ---------------------------------------------------------------------------

@@ -317,7 +317,7 @@ backend logic.
 `_controller.py` (`PagedAttentionController`) owns:
 
 - argument validation and normalization (`window_left >= -1`, `lse_mode`,
-  `logits_soft_cap`, the custom-mask contract, the causal envelope);
+  `logits_soft_cap`, the custom-mask contract);
 - level-1 pinning against a `Resolution` (semantic key and device binding)
   or an inline resolve;
 - level 2: the host-only `_PlanFacts` of the batch, the call into
@@ -427,8 +427,13 @@ flashinfer/
 1. Validate the metadata object and its device, normalize `head_dim_vo`,
    `kv_data_type`, `output_dtype` (q's own when omitted; an fp8 q has no
    default), `logits_soft_cap`, check the head counts and head dims,
-   `kv_layout`, `window_left`, `lse_mode`, the custom mask, and the causal
-   envelope when `causal=True`. The head counts and the head dims get one
+   `kv_layout`, `causal`, `window_left`, `lse_mode`, and the custom mask.
+   (Per-request causal `q_len > kv_len > 0` is checked per backend in
+   `preflight()` below: `fa2` accepts `0 < kv_len < 16` — `kv_len >= 16` is
+   declined under ledger M25 — and `fa3` accepts it when `use_sinks=False`,
+   writing `(0, -inf)` for the fully-masked rows when `use_sinks=False`, while
+   `trtllm-gen`, `cake` and `cudnn` decline any `q_len > kv_len > 0` with
+   `_BackendPlanUnsupportedError` so `auto` falls through to `fa2` / `fa3`.) The head counts and the head dims get one
    check each (`_expect_heads`: positive host ints, `num_qo_heads` divisible
    by `num_kv_heads`; `_expect_head_dims`: positive host ints), shared with
    `resolve_paged_attention()` and applied whatever the `backend` argument
@@ -1118,7 +1123,7 @@ did not declare.
 batch in one pinned int32 tensor with the layout
 `qo_indptr (b+1) | q_seq_lens (b) | cum_kv_seq_lens (b+1) | kv_page_indptr (b+1) | pages (b) | kv_last_page_len (b) | kv_seq_lens (b)`.
 It is filled with numpy from the mirrors at metadata construction, read by
-value validation and the causal-envelope check, and uploaded with one
+value validation (and per-backend preflight causal checks), and uploaded with one
 `copy_(non_blocking=True)` the first time a plan needs a device form; the
 device forms are slices of that one buffer. The tensor is pinned when CUDA is
 available and pageable otherwise (host-only tests). Its lifetime is the
@@ -1160,8 +1165,11 @@ non-decreasing (`q_len == 0` is a padding row) and the batch holds at least
 one query token; `qo_indptr[0] == 0`; the longest query is at most `max_q_len`;
 `kv_seq_lens >= 0`; the longest KV is at most `max_kv_len` and the table
 capacity; the flat page-id list covers `sum(ceil(kv_len / page_size))`
-entries. `validate_causal_envelope` (only with `causal=True`) requires
-`q_len <= kv_len` for every request with `kv_len > 0`.
+entries. Per-backend causal envelope checks (`causal_envelope_violation`,
+only with `causal=True`) are run in `preflight()`: `trtllm-gen`, `cake` and
+`cudnn` decline any request with `q_len > kv_len > 0`, `fa2` declines
+`q_len > kv_len >= 16` (ledger M25), and `fa3` declines `q_len > kv_len > 0`
+when `use_sinks=True`.
 
 ## Input contract
 
@@ -1307,13 +1315,26 @@ with the constraint named.
 `kv_seq_lens[i] == 0` is legal and marks a padding row (vLLM's CUDA-graph
 padding fills `seq_lens` with 0 and the table row with its null block;
 SGLang's fill value 1 is an ordinary live row). The library guarantees that no page of that row
-is read and that every other row is unchanged; the row's output and LSE are
-unspecified by contract and may be left unwritten, so an engine must never
-read a padding row. fa2/fa3 and cuDNN write a zero output row and an LSE of
-`-inf`, trtllm-gen leaves the rows untouched (measured with a NaN-poisoned
-output allocation), cake declines the batch; measured on
-B200 with the native calls. Implementation: value validation
-rejects only negative lengths; the causal envelope exempts padding rows; the
+is read and that every other row is unchanged. On `fa2` and `fa3` with `use_sinks=False`, a
+`kv_len == 0` row is guaranteed by contract to write a zero output row and an
+LSE of `-inf` (eager and CUDA-graph mode, both LSE bases; pinned by
+`tests/experimental/paged_attention/test_paged_attention_prototype.py::test_fa_empty_kv_rows_write_zero_and_neg_inf`;
+with `use_sinks=True`, `fa2` writes zero output and the sink logit in the
+planned LSE base).
+On other backends the row's output and LSE remain unspecified by contract and
+may be left unwritten, so an engine that can land on `trtllm-gen` or `cudnn`
+must never read a padding row (`trtllm-gen` leaves the rows untouched when
+measured with a NaN-poisoned output allocation, `cudnn` writes zero and
+`-inf` on B200 but is not promised until verified on cuDNN 9.27, and `cake`
+declines the batch). Implementation: value validation
+rejects only negative lengths; the per-backend causal envelope check in
+`trtllm-gen`, `cake` and `cudnn` exempts padding rows (while `fa2` for
+`0 < kv_len < 16` and `fa3` without sinks accept causal `q_len > kv_len > 0`
+rows and write `(0, -inf)` for the fully-masked leading rows when
+`use_sinks=False`, pinned by
+`tests/experimental/paged_attention/test_legacy_unified_batch_prefill_kernels.py::test_paged_prefill_fully_masked_rows`
+and `tests/experimental/paged_attention/test_paged_attention_cuda_graph.py::test_fa2_graph_replan_accepts_causal_q_gt_kv_fill_rows`;
+`fa2` declines `kv_len >= 16` under ledger M25); the
 derived last-page length of a padding row is `page_size` by the
 `kv - (pages - 1) * page_size` formula (the FA kernel never reads it, since
 its indptr span is empty); the flat-to-dense gather clamps a page-less row to
@@ -1368,7 +1389,10 @@ mode), and in graph mode the indices keep the capacity's row count.
 All of these are `plan()` arguments, capability-checked at resolve and plan
 time, and frozen by the first graph-mode plan:
 
-- `causal` (required): `True` also enforces the causal envelope. Every backend
+- `causal` (required): when `True`, `trtllm-gen`, `cake` and `cudnn` decline
+  `q_len > kv_len > 0` in `preflight()` (so `auto` falls through to `fa2` /
+  `fa3`, where `fa2` accepts `0 < kv_len < 16` under ledger M25 and `fa3`
+  accepts it without sinks). Every backend
   declares non-causal support; trtllm-gen's was measured on B200
   (`_capabilities.py` comment; `test(paged_attention): trtllm-gen non-causal
   capability by measurement`).
@@ -1672,6 +1696,7 @@ and referred to by id elsewhere.
 | M21 | The fa2 attention-sink kernel variant is wrong at head_dim 512 (B200: max abs err 1.4–1.75, LSE off by ~3; D64/128/256 sinks and D512 without sinks are exact; the legacy `BatchAttentionWithAttentionSinkWrapper` shows the same). Found by the XQA legacy grid once WP-T declared D512. | fa2 declares `sinks_head_dims = {64, 128, 256}`, so `use_sinks=True` at (512, 512) is excluded at resolve with the reason; `tests/experimental/paged_attention/test_paged_attention_features.py::test_fa2_kernel_sinks_head_dim_512_defect` is a strict xfail on the kernel through the legacy sink wrapper — a kernel fix turns it into XPASS and asks for the capability flip; the XQA conversion's D512 + sink rows skip with the resolve reason. |
 | M22 | `_FaBackend.preflight` declined `use_sinks=True` with an fp8 KV cache as "not verified" although the capability table admits both; the XQA legacy suite runs the pair natively. Measured on B200 (e4m3 / e5m2, D128 / D256): the sink variant with `sm_scale * k_scale` and `out * v_scale` matches the sink-aware oracle to 4e-3. | Decline removed; `tests/experimental/paged_attention/test_paged_attention_features.py::test_attention_sinks_with_fp8_kv` pins the pair against the oracle. |
 | M23 | trtllm-gen, cake and cuDNN read the slots of a request's last page past `kv_len` (the masked probabilities are 0, but `0 * NaN` reaches the output); fa2 zeroes the tail before the PV product. The TensorSpeed and modular legacy suites poison exactly that tail and expect it ignored. | Input contract (`PagedAttentionMetadata` docstring, "In-page tail"): the tail must be finite, any finite content is exact. Not a backend defect — the legacy TensorSpeed kernel masks it, the shared native kernels do not. Measured on B200 with a NaN tail: fa2 is exact, trtllm-gen, cake and cuDNN are not; the contract therefore requires finite tails (no test pins the per-backend outcome). |
+| M25 | In the upstream FA2 paged kernel (`include/flashinfer/attention/prefill.cuh:4598-4645`), `mask_iteration` and `num_iterations` compute `uint32_t` `kv_len + ... - qo_len`, which underflows whenever causal `q_len > kv_len >= CTA_TILE_KV` (`CTA_TILE_KV >= 16`) and silently skips `logits_mask` on `iter < mask_iteration` (B200, bf16, 8/2 heads: D128 q 65 / kv 64 → masked row 0 non-zero up to 0.57, live rows off by 3.71; D64 q 65 / kv 64 → live rows off by 3.15; D512 q 65 / kv 64 → live rows off by 3.77; `kv_len < 16` guarantees `mask_iteration == 0` and matches the oracle across all head dims). | `_FaBackend.preflight()` declines causal `q_len > kv_len >= 16` on `fa2` with `_BackendPlanUnsupportedError` while accepting `0 < kv_len < 16` (covering the `#4452` fixture and SGLang's `kv_len = 1` fill rows); `tests/experimental/paged_attention/test_paged_attention_features.py::test_fa2_kernel_causal_q_gt_kv_underflow_defect` is a strict xfail on the kernel through the legacy wrapper — a kernel fix turns it into XPASS and asks to lift the `kv_len < 16` guard. |
 | — | Only exact SM100 `(10, 0)` has a measured `auto` rule, fitted on GB200 with cudnn-frontend 1.32 / cuDNN 9.27. Its cuDNN region follows the library's gate, which holds from cuDNN 9.24, so cuDNN also leads there on cuDNN 9.24 to 9.26, for which this API has no timings. SM90 and the other SM10x parts take fixed orders keyed on `max_q_len`, SM8x and SM12x one fixed order; those orders are pinned by CPU tests and not measured through this API. On H100 the SM90 order differs from the legacy wrapper's `auto` (D2). | Needs a measured run per architecture; `explain()` shows the order a plan walked. |
 | — | The GB200 comparison flags a few CUDA-graph shapes that run the same backend under both APIs as confirmed regressions in each run (9 of the 219 main-list shapes, at most 6.8% and 21 us). The comparison flags as many when both measured slots run the legacy wrapper (about 3% of same-backend shapes per run; per-shape slot ratio 0.967 to 1.025 over 24 processes), so the flags measure the harness, not the API. | Read same-backend CUDA-graph rows against that A/A floor; see "Measurement basis". |
 | — | A masked plan on a CUDA-graph instance matches the masked oracle, but is not the legacy wrapper's kernel choice: `plan()` has no `uniform_q_len` hint, so the query tile is sized from the capacity and the SM90 fp8-KV verify kernel the legacy wrapper dispatches for that hint is not reached (from the code; no SM90 run). With `causal=False` the result equals the legacy wrapper's; with `causal=True` the unified API ANDs the causal envelope into the mask, which the legacy `MaskMode.CUSTOM` ignores, by design. The envelope's transient device memory is measured (about 6 bytes per mask position); its wall time and the packing's per plan are not. | Benchmark item; `tests/experimental/paged_attention/test_paged_attention_fa_prepared.py::test_graph_capture_replan_replay_with_custom_mask`, `::test_masked_graph_replan_in_the_flat_form_at_page_size_one` and `::test_masked_graph_replan_under_an_inferred_capacity` pin the result (B200, bf16). |

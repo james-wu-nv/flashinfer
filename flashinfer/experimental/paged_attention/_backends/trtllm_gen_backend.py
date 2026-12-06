@@ -29,7 +29,12 @@ from typing import Any, Optional
 import torch
 
 from .._contracts import LN2, PlanMetadata
-from .._planning import FORM_BLOCK_TABLES, FORM_CUM_KV_SEQ_LENS, Derived
+from .._planning import (
+    FORM_BLOCK_TABLES,
+    FORM_CUM_KV_SEQ_LENS,
+    Derived,
+    causal_envelope_violation,
+)
 from ._capabilities import _BackendPlanUnsupportedError, _workspace_too_small
 
 # Page sizes the trtllm-gen paged context kernel is shipped for (the
@@ -77,6 +82,10 @@ class _TrtllmGenBackend:
                 f"{self.name} has no non-causal sliding-window context kernel "
                 "(window_left >= 0 requires causal=True)"
             )
+        if meta.causal:
+            msg = causal_envelope_violation(meta.qo_indptr_cpu, meta.kv_seq_lens_cpu)
+            if msg is not None:
+                raise _BackendPlanUnsupportedError(f"{self.name}: {msg}")
         if self.name == "cake" and int(meta.kv_seq_lens_cpu.min()) == 0:
             # Measured on B200 (cake_fmha context, bf16, page 16): a request
             # with kv_len == 0 never returns — the device hangs (ledger M19).
