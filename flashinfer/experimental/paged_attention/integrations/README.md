@@ -13,7 +13,7 @@ FlashInfer 0.7.4, so every sketch keeps the legacy path beside the new branch. C
 - **Not run in an engine.** Neither sketch has been run against the live engine: no vLLM or SGLang code was executed,
   no engine test exercises them, and no number in the notes was measured inside an engine.
 - **Engine commits read.** vLLM `6311f4474f` and SGLang `144bcf56cf` (commit date of both: 2026-11-27); library
-  `2d32aa991`, equal in package and tests to the PR head `fb51ca6db`. Only a sample of the notes' engine anchors was
+  `dd1e21bd6`, equal in package and tests to the PR head `0b6751a92`. Only a sample of the notes' engine anchors was
   re-opened for this index.
 - **Machine-checked instead:** the library half, by the tests below. They build synthetic tensors in the engines'
   shapes, import no engine code, and the numerical ones compare with an independent fp32 oracle
@@ -70,31 +70,31 @@ moves today.
 Library-side, closed (each item re-checked against the code at `980715cb7`):
 
 - **Flat-to-dense derivation.** cuDNN gathers pages by table width before masking, so the dense table derived from
-  flat page ids clamps each row's tail to the request's own last page (`PA/_planning.py:452-483`; fuzzer mutation
+  flat page ids clamps each row's tail to the request's own last page (`PA/_planning.py:473-504`; fuzzer mutation
   `csr_overallocated_nan_tail`).
-- **`window_left < -1`** is rejected at resolve and at `plan()` for every backend (`PA/_contracts.py:36-43`). At this
+- **`window_left < -1`** is rejected at resolve and at `plan()` for every backend (`PA/_contracts.py:76-85`). At this
   checkout the trtllm-gen launcher and the legacy context function reject it too (`flashinfer/prefill.py:9498`,
   `csrc/trtllm_fmha_kernel_launcher.cu:129`): the SM100-only wrong result this list used to describe is not reachable.
 - **Tensor ABI.** `run()` rejects, for every backend, a `q` that is not dense along `head_dim`, token-major and 16-byte
-  aligned, and a K / V pool that is not dense along `head_dim` (`PA/_controller.py:906-985`); within that rule every
+  aligned, and a K / V pool that is not dense along `head_dim` (`PA/_controller.py:975-1054`); within that rule every
   backend, cuDNN included, reads strided views such as a fused-QKV head slice. fa3, trtllm-gen and cake also need K and
   V to share strides. Head dims (192, 128) are declared for cuDNN only (`PA/_backends/_capabilities.py`).
 - **Page table.** trtllm-gen declines a non-contiguous table in its preflight, so `auto` moves on and a named backend
-  raises (`PA/_backends/trtllm_gen_backend.py:88-104`). An eager cuDNN plan binds a table of its own built from each
+  raises (`PA/_backends/trtllm_gen_backend.py:101-117`). An eager cuDNN plan binds a table of its own built from each
   request's pages; a CUDA-graph plan binds the reserved table with the caller's columns, whose pages must then hold
-  finite values. A dense graph capacity requires `table_width == ceil(max_kv_len / page_size)` (`PA/_graph.py:121-142`).
+  finite values. A dense graph capacity requires `table_width == ceil(max_kv_len / page_size)` (`PA/_graph.py:122-143`).
 - **cuDNN graph cache.** The key holds the page table's shape and strides (`_prefill_descriptor_key`,
   `flashinfer/cudnn/prefill.py:345-417`). That file equals upstream `main` (`a0b040ea9`) here, so the fix is no longer
   a change of this branch, which keeps regression tests for it (`tests/attention/test_cudnn_graph_cache_key.py`).
 - **Graph lifecycle.** The first successful graph-mode `plan()` freezes the backend and every semantic argument,
   staging into the reserved storage is transactional, and an inferred capacity is published only with a successful
-  plan (`PA/_controller.py:720-744`, `PA/_graph.py:373-416`). A graph instance is re-planned by calling `plan()` again
+  plan (`PA/_controller.py:762-812`, `PA/_graph.py:382-425`). A graph instance is re-planned by calling `plan()` again
   with the same arguments: the class has no other re-plan method.
 - **Rows and plan cost.** `kv_len == 0` is a legal padding row (vLLM's graph padding) and so is `q_len == 0`; SGLang's
   fill value 1 is an ordinary live row. With both host mirrors, metadata construction and `plan()` read nothing back
   from the device and upload from pinned memory only (`test_warm_plan_uploads_from_pinned_memory_only` in
   `T/test_paged_attention_prototype.py`); by the code, an eager cuDNN plan adds five small kernels for its own table
-  (`PA/_backends/cudnn_backend.py:267-274`), not re-measured.
+  (`PA/_backends/cudnn_backend.py:276-283`), not re-measured.
 
 Library-side, open (details in the notes; the missing axes are the "reason" column above):
 
